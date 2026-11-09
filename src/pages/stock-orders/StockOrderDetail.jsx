@@ -319,7 +319,11 @@ function useStockOrder(id, { onChanged, onDeleted }) {
   const changedRef = useRef(onChanged)
   changedRef.current = onChanged
 
-  useEffect(() => () => Object.values(timers.current).forEach(clearTimeout), [])
+  const flushRef = useRef(null)
+  useEffect(() => () => {
+    Object.values(timers.current).forEach(clearTimeout)
+    if (flushRef.current) flushRef.current().catch(() => {})
+  }, [])
   useEffect(() => {
     setLineDrafts({})
     setHeaderDraft({})
@@ -419,6 +423,7 @@ function useStockOrder(id, { onChanged, onDeleted }) {
     const ids = lineIds || Object.keys(draftsRef.current.lines).map(Number)
     await Promise.all([...ids.map((lid) => saveLine(lid)), saveHeader()])
   }, [saveLine, saveHeader])
+  flushRef.current = flush
 
   const run = async (label, fn, success) => {
     setBusy(label)
@@ -698,7 +703,7 @@ function Side({ ctx }) {
             <TextInput value={h.number} invalid={!String(h.number).trim()} onChange={(v) => ctx.editHeader('number', v)} onBlur={() => ctx.saveHeader()} />
           </Field>
           <Field label="Date" required>
-            <DateInput value={h.order_date} onChange={(v) => v && ctx.editHeader('order_date', v, true)} aria-label="Date" />
+            <DateInput value={h.order_date} onChange={(v) => v && ctx.editHeader('order_date', v)} aria-label="Date" />
           </Field>
           <Field label="Supplier">
             <TextInput value={h.supplier} onChange={(v) => ctx.editHeader('supplier', v)} onBlur={() => ctx.saveHeader()} />

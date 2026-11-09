@@ -186,8 +186,10 @@ export function DateInput({ value, onChange, onCommit, size, className, isDisabl
   const picked = useRef(false)
   const [mode, setMode] = useState(null)
   useEffect(() => {
-    latest.current = value || ''
-    committed.current = value || ''
+    const v = value || ''
+    if (v === latest.current) return
+    latest.current = v
+    committed.current = v
   }, [value])
   const commit = () => {
     if (!onCommit || latest.current === committed.current) return
