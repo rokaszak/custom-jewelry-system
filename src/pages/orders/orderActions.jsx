@@ -205,7 +205,7 @@ export function OrderActionsProvider({ children, onCompleted }) {
         isDismissable={false}
         size="sm"
         title="Atnaujinti kitas datas?"
-        description="Pakeitus datą, kitos dvi datos gali būti perskaičiuotos pagal standartinius tarpus. Pažymėtos datos bus išsaugotos."
+        description="Data išsaugota. Žemiau pasiūlytos kitos datos pagal įprastus tarpus. Pažymėtos bus pakeistos, nepažymėtos liks kaip yra."
         footer={
           <>
             <Button variant="tertiary" onPress={closeRecalcDiscard}>Atšaukti</Button>
@@ -219,7 +219,7 @@ export function OrderActionsProvider({ children, onCompleted }) {
               <Check checked={r.checked} onChange={(v) => setRecalc((s) => ({ ...s, rows: s.rows.map((x, j) => (j === i ? { ...x, checked: v } : x)) }))}>
                 <span className="text-[13px] font-medium">{DATE_FIELDS[r.field]}</span>
               </Check>
-              <DateInput size="sm" className="w-40" aria-label={DATE_FIELDS[r.field]} value={r.value} onChange={(v) => setRecalc((s) => ({ ...s, rows: s.rows.map((x, j) => (j === i ? { ...x, value: v } : x)) }))} />
+              <DateInput size="sm" className="w-40" aria-label={DATE_FIELDS[r.field]} value={r.checked ? r.value : recalc.order?.[r.field] || ''} isDisabled={!r.checked} onChange={(v) => setRecalc((s) => ({ ...s, rows: s.rows.map((x, j) => (j === i ? { ...x, value: v } : x)) }))} />
             </div>
           ))}
         </div>
