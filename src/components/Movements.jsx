@@ -49,9 +49,9 @@ const LEGACY_PREFIX = /^(Migration note: |Migrated from 1\.x: )/
 function describe(m) {
   const plain = Math.abs(Number(m.qty) || 0)
   if (m.type === 'demand') {
-    const need = /^Needs (.+)$/.exec(m.note || '')
-    if (need) return { label: 'Added to order', prep: '', amount: need[1], text: '' }
-    return { label: m.note || 'Order line changed', prep: '', amount: '', text: '' }
+    const need = /^Needs (\d[\d.]*(?: \S+)?(?: (?:at|·) \d[\d.]*)?)$/.exec(m.note || '')
+    if (need) return { label: 'Added to order', prep: '', amount: need[1].replace(' at ', ' · '), text: '' }
+    return { label: (m.note || 'Order line changed').replace(/ at 999\b/g, ' · 999'), prep: '', amount: '', text: '' }
   }
   const [label, prep] = VERB[m.type] || [MOVEMENT_LABELS[m.type] || m.type, '']
   const amount = m.qty !== 0 ? (SIGNED.includes(m.type) ? `${m.qty > 0 ? '+' : '−'}${qty(plain, m.unit)}` : qty(plain, m.unit)) : ''

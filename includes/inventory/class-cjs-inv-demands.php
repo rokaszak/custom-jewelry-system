@@ -20,8 +20,34 @@ class CJS_Inv_Demands {
         add_action('woocommerce_before_delete_order', [__CLASS__, 'on_order_trashed'], 10, 1);
         add_action('before_delete_post', [__CLASS__, 'on_post_trashed'], 10, 1);
         add_action('woocommerce_untrash_order', [__CLASS__, 'on_order_restored'], 10, 1);
+        add_filter('cjs_inv_items_lookup', [__CLASS__, 'items_lookup'], 10, 2);
+        add_filter('cjs_inv_preview_requirements', [__CLASS__, 'preview_requirements'], 10, 2);
         add_action(CJS_Inv_Discrepancies::CRON_HOOK, [CJS_Inv_Discrepancies::class, 'daily']);
         add_action('init', [CJS_Inv_Discrepancies::class, 'ensure_scheduled'], 20);
+    }
+
+    public static function items_lookup($found, $ids) {
+        $ids = array_values(array_unique(array_filter(array_map('absint', (array) $ids))));
+        $out = is_array($found) ? $found : [];
+        if (!$ids) {
+            return $out;
+        }
+        foreach (CJS_Inv_Catalog::items_by_ids($ids) as $id => $it) {
+            $cat = CJS_Inv_Catalog::category((int) $it['category_id']);
+            $out[(int) $id] = [
+                'id' => (int) $id,
+                'name' => (string) $it['name'],
+                'unit' => (string) $it['unit'],
+                'category_id' => (int) $it['category_id'],
+                'category' => $cat ? (string) $cat['name'] : '',
+                'per_piece' => (bool) $it['per_piece'],
+                'archived' => (bool) $it['archived'],
+                'free' => (float) $it['free'],
+                'metal' => $it['metal'] !== null ? (string) $it['metal'] : null,
+                'praba' => $it['praba'],
+            ];
+        }
+        return $out;
     }
 
     public static function row($id) {
@@ -164,64 +190,218 @@ class CJS_Inv_Demands {
             return;
         }
         $requirements = apply_filters('cjs_inv_order_requirements', [], $order);
-        CJS_Inv_DB::transaction(function () use ($requirements, $order_id) {
-            $plan = [];
-            $metal_groups = [];
-            $per_order = [];
-            foreach (is_array($requirements) ? $requirements : [] as $req) {
-                if (!is_array($req)) {
-                    continue;
-                }
-                $qty = CJS_Inv_DB::num(array_key_exists('qty', $req) ? $req['qty'] : ($req['grams'] ?? 0));
-                if (!$qty || $qty <= 0) {
-                    continue;
-                }
-                $praba = self::requirement_praba($req);
-                $order_level = ($req['scope'] ?? 'product') === 'order';
-                $order_item_id = $order_level ? 0 : absint(is_scalar($req['order_item_id'] ?? null) ? $req['order_item_id'] : 0);
-                $metal = self::requirement_metal($req, $praba);
-                if ($metal) {
-                    if ($praba === null && $metal['item_praba'] !== null) {
-                        $praba = $metal['item_praba'];
-                    }
-                    $at_ref = CJS_Inv_Flow::requirement_raw($qty, $praba, CJS_Inv_Flow::category_rules($metal['category_id']));
-                    $gk = ($order_level ? 'o' : 'p' . $order_item_id) . '|' . $metal['category_id'] . '|' . CJS_Inv_Metals::key($metal['metal']);
-                    if (!isset($metal_groups[$gk])) {
-                        $metal_groups[$gk] = ['order_item_id' => $order_item_id ?: null, 'metal' => $metal, 'qty' => 0.0, 'req' => $req];
-                        $plan[] = ['metal', $gk];
-                    }
-                    $metal_groups[$gk]['qty'] = round($metal_groups[$gk]['qty'] + $at_ref, 8);
-                    continue;
-                }
-                $item_id = absint(is_scalar($req['item_id'] ?? null) ? $req['item_id'] : 0);
-                if (!$item_id || !CJS_Inv_Catalog::item_row($item_id)) {
-                    continue;
-                }
-                $req['item_id'] = $item_id;
-                $req['qty'] = CJS_Inv_Flow::requirement_qty($qty, $praba, CJS_Inv_Flow::rules($item_id));
-                if ($order_level) {
-                    $per_order[] = $req;
-                    continue;
-                }
-                $plan[] = ['item', $req + ['order_item_id_clean' => $order_item_id ?: null]];
-            }
-            foreach ($plan as [$kind, $entry]) {
+        $dropped = [];
+        CJS_Inv_DB::transaction(function () use ($requirements, $order_id, &$dropped) {
+            $plan = self::plan_requirements(is_array($requirements) ? $requirements : []);
+            $dropped = $plan['dropped'];
+            foreach ($plan['sequence'] as [$kind, $entry]) {
                 if ($kind === 'metal') {
-                    $g = $metal_groups[$entry];
-                    self::insert_metal($order_id, $g['order_item_id'], $g['metal']['category_id'], $g['metal']['metal'], CJS_Inv_Flow::ceil3($g['qty']), self::requirement_opts($g['req']));
+                    $g = $plan['metal'][$entry];
+                    self::insert_metal($order_id, $g['order_item_id'], $g['metal']['category_id'], $g['metal']['metal'], CJS_Inv_Flow::ceil3($g['qty']), self::requirement_opts($g['req']) + self::entered_opts($g['weight'], $g['praba']));
                     continue;
                 }
-                self::insert($order_id, $entry['order_item_id_clean'], (int) $entry['item_id'], (float) $entry['qty'], self::requirement_opts($entry));
+                if ($kind === 'need') {
+                    $n = $plan['needs'][$entry];
+                    try {
+                        CJS_Inv_Needs::create($order_id, $n['order_item_id'], $n['need'], (float) $n['qty'], self::requirement_opts($n['req']) + ['scope' => $n['scope']]);
+                    } catch (Throwable $e) {
+                        error_log('CJS need could not be added to order ' . (int) $order_id . ': ' . $e->getMessage());
+                        $dropped[] = ['index' => (int) $n['indexes'][0], 'source' => is_scalar($n['req']['source'] ?? null) ? (string) $n['req']['source'] : null, 'source_ref' => is_scalar($n['req']['source_ref'] ?? null) ? (string) $n['req']['source_ref'] : null, 'reason' => 'need_failed'];
+                    }
+                    continue;
+                }
+                $item = $plan['items'][$entry];
+                self::insert($order_id, $item['order_item_id_clean'], (int) $item['item_id'], (float) $item['qty'], self::requirement_opts($item));
             }
-            foreach (self::merge_order_level($per_order) as $req) {
+            foreach (self::merge_order_level($plan['per_order']) as $req) {
                 self::insert($order_id, null, (int) $req['item_id'], (float) $req['qty'], self::requirement_opts($req));
             }
         });
+        foreach ($dropped as $d) {
+            if (($d['source'] ?? null) !== 'pofw') {
+                continue;
+            }
+            try {
+                error_log('CJS: POFW inventory line dropped on order ' . (int) $order_id . ' (' . (string) ($d['source_ref'] ?? '') . ', ' . $d['reason'] . ')');
+                CJS_Logger::log('POFW inventory line dropped', 'warning', 'order', $order_id, ['source_ref' => $d['source_ref'], 'reason' => $d['reason']], true);
+            } catch (Throwable $e) {
+                error_log('CJS dropped line log failed: ' . $e->getMessage());
+            }
+        }
         $order->update_meta_data('_cjs_inv_requirements_applied', 'yes');
         if ($order->get_meta(self::FIRST_ASSIGN_META) !== 'yes') {
             $order->update_meta_data(self::FIRST_ASSIGN_META, 'pending');
         }
         $order->save_meta_data();
+    }
+
+    public static function plan_requirements(array $requirements): array {
+        $plan = ['metal' => [], 'items' => [], 'per_order' => [], 'needs' => [], 'sequence' => [], 'dropped' => []];
+        $index = -1;
+        foreach ($requirements as $req) {
+            $index++;
+            if (!is_array($req)) {
+                continue;
+            }
+            $source = is_scalar($req['source'] ?? null) && $req['source'] !== '' ? (string) $req['source'] : null;
+            $source_ref = is_scalar($req['source_ref'] ?? null) && $req['source_ref'] !== '' ? (string) $req['source_ref'] : null;
+            $qty = CJS_Inv_DB::num(array_key_exists('qty', $req) ? $req['qty'] : ($req['grams'] ?? 0));
+            if (!$qty || $qty <= 0) {
+                $plan['dropped'][] = ['index' => $index, 'source' => $source, 'source_ref' => $source_ref, 'reason' => 'qty'];
+                continue;
+            }
+            $praba = self::requirement_praba($req);
+            $order_level = ($req['scope'] ?? 'product') === 'order';
+            $order_item_id = $order_level ? 0 : absint(is_scalar($req['order_item_id'] ?? null) ? $req['order_item_id'] : 0);
+            if (isset($req['need'])) {
+                $need = CJS_Inv_Needs::clean($req['need']);
+                if (!$need || CJS_Inv_Metals::tracked((int) $need['category_id'])) {
+                    $plan['dropped'][] = ['index' => $index, 'source' => $source, 'source_ref' => $source_ref, 'reason' => 'need_invalid'];
+                    continue;
+                }
+                $nk = ($order_level ? 'o' : 'p' . $order_item_id . '#' . $index) . '|' . $need['category_id'] . '|' . md5((string) wp_json_encode($need['fields']));
+                if (!isset($plan['needs'][$nk])) {
+                    $plan['needs'][$nk] = ['need' => $need, 'qty' => 0.0, 'order_item_id' => $order_item_id ?: null, 'scope' => $order_level ? 'order' : 'product', 'req' => $req, 'indexes' => []];
+                    $plan['sequence'][] = ['need', $nk];
+                }
+                $plan['needs'][$nk]['qty'] = max((float) $plan['needs'][$nk]['qty'], (float) $qty);
+                $plan['needs'][$nk]['indexes'][] = $index;
+                continue;
+            }
+            $metal = self::requirement_metal($req, $praba);
+            if ($metal) {
+                if ($praba === null && $metal['item_praba'] !== null) {
+                    $praba = $metal['item_praba'];
+                }
+                $metal_rules = CJS_Inv_Flow::category_rules($metal['category_id']);
+                $group_praba = $metal_rules['has_fineness'] ? ($praba ?? CJS_Inv_Flow::PRABA_REF) : null;
+                $gk = ($order_level ? 'o' : 'p' . $order_item_id) . '|' . $metal['category_id'] . '|' . CJS_Inv_Metals::key($metal['metal']) . '|' . ($group_praba !== null ? CJS_Inv_DB::fmt($group_praba) : '');
+                if (!isset($plan['metal'][$gk])) {
+                    $plan['metal'][$gk] = ['order_item_id' => $order_item_id ?: null, 'metal' => $metal, 'qty' => 0.0, 'weight' => 0.0, 'praba' => $group_praba, 'req' => $req, 'indexes' => []];
+                    $plan['sequence'][] = ['metal', $gk];
+                }
+                $plan['metal'][$gk]['weight'] = round($plan['metal'][$gk]['weight'] + (float) $qty, 8);
+                $plan['metal'][$gk]['qty'] = CJS_Inv_Flow::requirement_raw($plan['metal'][$gk]['weight'], $group_praba, $metal_rules);
+                $plan['metal'][$gk]['indexes'][] = $index;
+                continue;
+            }
+            $item_id = absint(is_scalar($req['item_id'] ?? null) ? $req['item_id'] : 0);
+            if (!$item_id || !CJS_Inv_Catalog::item_row($item_id)) {
+                $untracked = !$item_id && (array_key_exists('metal', $req) || array_key_exists('category_id', $req) || array_key_exists('category', $req));
+                $plan['dropped'][] = ['index' => $index, 'source' => $source, 'source_ref' => $source_ref, 'reason' => $untracked ? 'metal_untracked' : 'item_missing'];
+                continue;
+            }
+            $req['item_id'] = $item_id;
+            $req['qty'] = CJS_Inv_Flow::requirement_qty($qty, $praba, CJS_Inv_Flow::rules($item_id));
+            if ($order_level) {
+                $plan['per_order'][] = $req + ['index' => $index];
+                continue;
+            }
+            $plan['items'][] = $req + ['order_item_id_clean' => $order_item_id ?: null, 'index' => $index];
+            $plan['sequence'][] = ['item', count($plan['items']) - 1];
+        }
+        return $plan;
+    }
+
+    public static function preview_requirements($result, $requirements = []) {
+        try {
+            $plan = self::plan_requirements(is_array($requirements) ? $requirements : []);
+            $lines = [];
+            foreach ($plan['sequence'] as [$kind, $entry]) {
+                if ($kind === 'metal') {
+                    $g = $plan['metal'][$entry];
+                    $unit_id = self::requirement_unit($g['metal']['category_id']);
+                    $best = CJS_Inv_Metals::best($g['metal']['category_id'], $g['metal']['metal'], $unit_id);
+                    $rules = CJS_Inv_Flow::category_rules($g['metal']['category_id']);
+                    $lines[] = [
+                        'indexes' => $g['indexes'],
+                        'kind' => 'metal',
+                        'item_id' => $best ? (int) $best['id'] : 0,
+                        'category_id' => (int) $g['metal']['category_id'],
+                        'metal' => (string) $g['metal']['metal'],
+                        'praba' => $rules['has_fineness'] ? CJS_Inv_Flow::PRABA_REF : null,
+                        'qty' => CJS_Inv_Flow::ceil3($g['qty']),
+                        'unit' => CJS_Inv_Catalog::unit_label($unit_id),
+                        'scope' => $g['order_item_id'] ? 'product' : 'order',
+                    ];
+                    continue;
+                }
+                if ($kind === 'need') {
+                    $n = $plan['needs'][$entry];
+                    $best = CJS_Inv_Needs::pick($n['need']);
+                    $need_qty = (float) $n['qty'];
+                    if ($best && (int) $best['per_piece'] === 1) {
+                        $need_qty = (float) ceil(round($need_qty, 4) - 0.00001);
+                    }
+                    $need_cat = CJS_Inv_Catalog::category((int) $n['need']['category_id']);
+                    $lines[] = [
+                        'indexes' => $n['indexes'],
+                        'kind' => 'need',
+                        'item_id' => $best ? (int) $best['id'] : 0,
+                        'category_id' => (int) $n['need']['category_id'],
+                        'metal' => '',
+                        'praba' => null,
+                        'qty' => $need_qty,
+                        'unit' => CJS_Inv_Catalog::unit_label($best ? (int) $best['unit_id'] : (int) ($need_cat['unit_id'] ?? 0)),
+                        'scope' => $n['scope'],
+                        'name' => $best ? (string) $best['name'] : (string) $n['need']['label'],
+                        'missing' => !$best,
+                    ];
+                    continue;
+                }
+                $lines[] = self::preview_item_line($plan['items'][$entry], [(int) $plan['items'][$entry]['index']], 'product');
+            }
+            $merged = self::merge_order_level($plan['per_order']);
+            $kept = [];
+            foreach ($merged as $i => $req) {
+                $kept[(int) $req['index']] = $i;
+            }
+            $indexes = [];
+            foreach ($merged as $i => $req) {
+                $indexes[$i] = [(int) $req['index']];
+            }
+            foreach ($plan['per_order'] as $req) {
+                if (isset($kept[(int) $req['index']])) {
+                    continue;
+                }
+                foreach ($merged as $i => $m) {
+                    if ((int) $m['item_id'] === (int) $req['item_id']) {
+                        $indexes[$i][] = (int) $req['index'];
+                        break;
+                    }
+                }
+            }
+            foreach ($merged as $i => $req) {
+                $lines[] = self::preview_item_line($req, $indexes[$i], 'order');
+            }
+            $dropped = [];
+            foreach ($plan['dropped'] as $d) {
+                $dropped[] = ['index' => (int) $d['index'], 'reason' => (string) $d['reason']];
+            }
+            return ['lines' => $lines, 'dropped' => $dropped];
+        } catch (Throwable $e) {
+            error_log('CJS preview requirements failed: ' . $e->getMessage());
+            return null;
+        }
+    }
+
+    private static function preview_item_line(array $req, array $indexes, $scope) {
+        $item = CJS_Inv_Catalog::item_row((int) $req['item_id']);
+        $qty = (float) $req['qty'];
+        if ($item && (int) $item['per_piece'] === 1) {
+            $qty = (float) ceil(round($qty, 4) - 0.00001);
+        }
+        return [
+            'indexes' => $indexes,
+            'kind' => 'item',
+            'item_id' => (int) $req['item_id'],
+            'category_id' => $item ? (int) $item['category_id'] : 0,
+            'metal' => '',
+            'praba' => self::requirement_praba($req),
+            'qty' => $qty,
+            'unit' => $item ? CJS_Inv_Catalog::unit_label((int) $item['unit_id']) : '',
+            'scope' => $scope,
+        ];
     }
 
     private static function requirement_opts(array $req) {
@@ -234,6 +414,35 @@ class CJS_Inv_Demands {
             'sale_price' => is_scalar($req['sale_price'] ?? null) ? $req['sale_price'] : null,
             'note' => $text($req['note'] ?? null),
         ];
+    }
+
+    public static function entered_opts($weight, $praba) {
+        $w = round((float) $weight, 4);
+        $p = $praba !== null ? CJS_Inv_Flow::clean_praba($praba) : null;
+        return $w > 0 && $p !== null ? ['entered_qty' => $w, 'entered_praba' => $p] : [];
+    }
+
+    public static function entered_row($weight, $praba) {
+        if (!CJS_Inv_DB::has_column('demands', 'entered_qty') || !CJS_Inv_DB::has_column('demands', 'entered_praba')) {
+            return [];
+        }
+        $opts = self::entered_opts($weight, $praba);
+        return $opts ?: ['entered_qty' => null, 'entered_praba' => null];
+    }
+
+    public static function entered(array $d) {
+        if (empty($d['metal'])) {
+            return null;
+        }
+        $at = round((float) ($d['qty'] ?? 0), 4);
+        $w = isset($d['entered_qty']) && $d['entered_qty'] !== null ? round((float) $d['entered_qty'], 4) : 0.0;
+        $p = isset($d['entered_praba']) && $d['entered_praba'] !== null ? CJS_Inv_Flow::clean_praba($d['entered_praba']) : null;
+        if ($w > 0 && $p !== null) {
+            $calc = CJS_Inv_Flow::ceil3(CJS_Inv_Flow::requirement_raw($w, $p, CJS_Inv_Flow::category_rules((int) ($d['category_id'] ?? 0))));
+            return abs($calc - $at) <= 0.0005 ? ['qty' => $w, 'praba' => $p, 'at' => $at] : null;
+        }
+        $legacy = self::weighed($d);
+        return $legacy ? $legacy + ['at' => $at] : null;
     }
 
     public static function requirement_praba(array $req) {
@@ -370,7 +579,8 @@ class CJS_Inv_Demands {
         if ($qty <= 0) {
             throw new CJS_Inv_Exception(new WP_Error('cjs_invalid', __('Quantity must be greater than zero.', 'custom-jewelry-system')));
         }
-        $id = CJS_Inv_DB::insert('demands', [
+        $entered = $metal && $rules['has_fineness'] && isset($opts['entered_qty'], $opts['entered_praba']) ? self::entered_row($opts['entered_qty'], $opts['entered_praba']) : [];
+        $id = CJS_Inv_DB::insert('demands', $entered + [
             'order_id' => absint($order_id),
             'order_item_id' => $order_item_id ? absint($order_item_id) : null,
             'item_id' => $item_id,
@@ -395,7 +605,7 @@ class CJS_Inv_Demands {
             'order_id' => absint($order_id),
             'demand_id' => $id,
             'note' => $rules['has_fineness']
-                ? sprintf(__('Needs %1$s %2$s at %3$s', 'custom-jewelry-system'), CJS_Inv_DB::fmt($qty), $unit_label, CJS_Inv_DB::fmt(CJS_Inv_Flow::PRABA_REF))
+                ? sprintf(__('Needs %1$s %2$s · %3$s', 'custom-jewelry-system'), CJS_Inv_DB::fmt($qty), $unit_label, CJS_Inv_DB::fmt(CJS_Inv_Flow::PRABA_REF))
                 : sprintf(__('Needs %1$s %2$s', 'custom-jewelry-system'), CJS_Inv_DB::fmt($qty), $unit_label),
             'created_at' => $opts['created_at'] ?? null,
         ]);
@@ -599,8 +809,9 @@ class CJS_Inv_Demands {
             return new WP_Error('cjs_invalid', __('Metal not found.', 'custom-jewelry-system'));
         }
         $at_ref = CJS_Inv_Flow::ceil3(CJS_Inv_Flow::requirement_raw((float) $weight, $p, CJS_Inv_Flow::category_rules($category_id)));
-        $demand_id = CJS_Inv_DB::transaction(function () use ($order_id, $order_item_id, $category_id, $metal, $at_ref) {
-            return self::insert_metal($order_id, $order_item_id, $category_id, $metal, $at_ref, ['source' => 'manual']);
+        $weighed = 'weighed:' . CJS_Inv_DB::fmt($weight) . '@' . CJS_Inv_DB::fmt($p);
+        $demand_id = CJS_Inv_DB::transaction(function () use ($order_id, $order_item_id, $category_id, $metal, $at_ref, $weighed) {
+            return self::insert_metal($order_id, $order_item_id, $category_id, $metal, $at_ref, ['source' => 'manual', 'source_ref' => $weighed] + self::entered_opts($weight, $p));
         });
         if (CJS_Inv_Flow::category_rules($category_id)['auto_assign']) {
             self::reserve_pending($item_ids);
@@ -758,10 +969,27 @@ class CJS_Inv_Demands {
             return self::add_manual((int) $demand['order_id'], $order_item_id, $new_item, $check, (string) $note);
         }
         $item_id = (int) $demand['item_id'];
-        $result = CJS_Inv_DB::transaction(function () use ($demand, $data) {
+        $entered = [];
+        $line_rules = CJS_Inv_Flow::line_rules($demand);
+        $metal_line = !empty($demand['metal']) && $line_rules['has_fineness'];
+        if ($metal_line && (isset($data['weight']) || isset($data['praba']))) {
+            $p = CJS_Inv_Flow::clean_praba($data['praba'] ?? null);
+            if ($p === null) {
+                return new WP_Error('cjs_invalid', __('Enter a praba between 1 and 1000.', 'custom-jewelry-system'));
+            }
+            $w = CJS_Inv_DB::num($data['weight'] ?? null);
+            if (!$w || $w <= 0) {
+                return new WP_Error('cjs_invalid', __('Quantity must be greater than zero.', 'custom-jewelry-system'));
+            }
+            $data['qty'] = CJS_Inv_Flow::ceil3(CJS_Inv_Flow::requirement_raw((float) $w, $p, CJS_Inv_Flow::category_rules((int) $demand['category_id'])));
+            $entered = self::entered_row($w, $p);
+        } elseif ($metal_line && isset($data['qty']) && abs((float) CJS_Inv_DB::num($data['qty']) - (float) $demand['qty']) > 0.00005) {
+            $entered = self::entered_row(0, null);
+        }
+        $result = CJS_Inv_DB::transaction(function () use ($demand, $data, $entered) {
             global $wpdb;
             $refill = false;
-            $row = ['updated_at' => CJS_Inv_DB::now()];
+            $row = $entered + ['updated_at' => CJS_Inv_DB::now()];
             if (array_key_exists('note', $data)) {
                 $row['note'] = $data['note'] !== '' ? sanitize_textarea_field($data['note']) : null;
             }
@@ -856,6 +1084,7 @@ class CJS_Inv_Demands {
         if ($ids) {
             self::reserve_pending(array_map('intval', $ids));
         }
+        CJS_Inv_Needs::retry_order((int) $order_id);
         CJS_Inv_Stock_Orders::relink_pending();
         CJS_Inv_Flow::settle_order((int) $order_id);
     }
@@ -935,6 +1164,7 @@ class CJS_Inv_Demands {
         if ($status) {
             CJS_Inv_Discrepancies::auto_close([], array_keys($status));
         }
+        CJS_Inv_Needs::after_stock($item_ids);
     }
 
     public static function warnings_for_order($order_id) {
@@ -1010,7 +1240,8 @@ class CJS_Inv_Demands {
         $sources = self::source_stock_orders($ids);
         $parts = CJS_Inv_Stock_Orders::ordered_parts($demands);
         $metal_items = [];
-        return array_map(function ($d) use ($alloc_by_demand, $po_lines, $sources, $parts, &$metal_items) {
+        $need_map = CJS_Inv_Needs::bound_map($ids);
+        return array_map(function ($d) use ($alloc_by_demand, $po_lines, $sources, $parts, $need_map, &$metal_items) {
             $allocs = $alloc_by_demand[(int) $d['id']] ?? [];
             $rules = CJS_Inv_Flow::line_rules($d);
             $metal = CJS_Inv_Metals::of_line($d);
@@ -1049,6 +1280,8 @@ class CJS_Inv_Demands {
                 'qty' => (float) $d['qty'],
                 'allocated' => (float) $d['qty_allocated'],
                 'missing' => $missing,
+                'frozen' => CJS_Inv_Flow::line_frozen($d),
+                'frozen_status' => CJS_Inv_Flow::line_frozen($d) ? CJS_Inv_Flow::order_status_label((int) $d['order_id']) : null,
                 'missing_at_default' => CJS_Inv_Flow::missing_at_default($missing, $rules),
                 'item_free' => $metal ? $metal_items[$mkey]['free'] : (float) $d['qty_on_hand'] - (float) $d['qty_reserved'],
                 'state' => $d['state'],
@@ -1057,7 +1290,9 @@ class CJS_Inv_Demands {
                 'ordered' => CJS_Inv_Flow::ordered_tag($d, $po),
                 'can_remove_returned' => $d['state'] === 'open' && $rules['returnable'] && $markers['returned'] && !array_intersect($states, ['reserved', 'out', 'used']),
                 'source' => $d['source'],
+                'need_id' => $need_map[(int) $d['id']] ?? null,
                 'note' => $d['note'],
+                'entered' => self::entered($d),
                 'sale_price' => $d['sale_price'] !== null ? (float) $d['sale_price'] : null,
                 'cost' => $cost,
                 'allocations' => $allocs,
@@ -1067,6 +1302,22 @@ class CJS_Inv_Demands {
                 'created_at' => $d['created_at'],
             ] + CJS_Inv_Stock_Orders::parts_fields($d, $parts);
         }, $demands);
+    }
+
+    public static function weighed(array $d) {
+        if (($d['source'] ?? '') !== 'manual' || empty($d['metal']) || !preg_match('/^weighed:([0-9]+(?:\.[0-9]+)?)@([0-9]+(?:\.[0-9]+)?)$/', (string) ($d['source_ref'] ?? ''), $m)) {
+            return null;
+        }
+        $w = (float) $m[1];
+        $p = (float) $m[2];
+        if ($w <= 0 || $p <= 0 || $p > 1000) {
+            return null;
+        }
+        $at = CJS_Inv_Flow::ceil3(CJS_Inv_Flow::requirement_raw($w, $p, CJS_Inv_Flow::category_rules((int) ($d['category_id'] ?? 0))));
+        if (abs($at - (float) $d['qty']) > 0.0005) {
+            return null;
+        }
+        return ['qty' => $w, 'praba' => $p];
     }
 
     public static function line_status(array $d, array $allocs = [], $missing = null, $po = null) {
@@ -1229,6 +1480,7 @@ class CJS_Inv_Demands {
                 'id' => (int) $r['id'],
                 'order' => $orders[(int) $r['order_id']] ?? ['id' => (int) $r['order_id'], 'number' => (string) $r['order_id']],
                 'metal' => ($lm = CJS_Inv_Metals::of_line($r)) ? $lm['metal'] : null,
+                'entered' => self::entered($r),
                 'qty' => (float) $r['qty'],
                 'allocated' => (float) $r['qty_allocated'],
                 'missing' => $missing,
@@ -1380,6 +1632,17 @@ class CJS_Inv_Demands {
              LEFT JOIN ' . CJS_Inv_DB::t('items') . " i ON i.id = d.item_id WHERE $where_sql ORDER BY COALESCE(d.metal, i.name) ASC, d.created_at ASC, d.id ASC LIMIT 2000",
             ARRAY_A
         ) ?: [];
+        $frozen_ids = [];
+        foreach ($rows as $r) {
+            if (empty($r['po_line_id']) && CJS_Inv_Flow::line_frozen($r)) {
+                $frozen_ids[] = (int) $r['id'];
+            }
+        }
+        if ($frozen_ids) {
+            $linked = array_map('intval', $wpdb->get_col('SELECT DISTINCT demand_id FROM ' . CJS_Inv_DB::t('demand_links') . ' WHERE demand_id IN (' . CJS_Inv_DB::ids_in($frozen_ids) . ')') ?: []);
+            $drop = array_flip(array_diff($frozen_ids, $linked));
+            $rows = array_values(array_filter($rows, function ($r) use ($drop) { return !isset($drop[(int) $r['id']]); }));
+        }
         $orders = CJS_Orders::order_labels(array_map(function ($r) { return (int) $r['order_id']; }, $rows));
         $parts = CJS_Inv_Stock_Orders::ordered_parts($rows);
         $po_lines = self::po_lines_for(array_map(function ($r) { return (int) $r['po_line_id']; }, $rows));
@@ -1423,6 +1686,8 @@ class CJS_Inv_Demands {
                 'status' => CJS_Inv_Flow::line_state($r),
                 'state' => (string) $r['state'],
                 'item_name' => CJS_Inv_Flow::line_name($r),
+                'metal' => $metal ? $metal['metal'] : null,
+                'entered' => self::entered($r),
                 'allocations' => $fine_allocs[(int) $r['id']] ?? [],
                 'pieces' => array_merge($tags[(int) $r['id']] ?? [], $split['demand'][(int) $r['id']] ?? []),
                 'note' => $r['note'],
@@ -1506,7 +1771,7 @@ class CJS_Inv_Demands {
         global $wpdb;
         array_unshift($where, 'l.qty > l.qty_received');
         return $wpdb->get_results(
-            'SELECT l.id AS line_id, l.stock_order_id, l.qty AS line_qty, l.qty_received, l.in_cart, l.note AS line_note, l.created_at, s.number, i.id AS item_id, i.name AS item_name, i.code, i.per_piece, i.returnable, i.category_id, i.unit_id, i.qty_on_hand, i.qty_reserved, ' . CJS_Inv_Metals::sql('i') . ' AS metal
+            'SELECT l.id AS line_id, l.stock_order_id, l.qty AS line_qty, l.qty_received, l.in_cart, l.note AS line_note, l.created_at, s.number, i.id AS item_id, i.name AS item_name, i.code, i.per_piece, i.returnable, i.category_id, i.unit_id, i.qty_on_hand, i.qty_reserved, i.praba AS item_praba, ' . CJS_Inv_Metals::sql('i') . ' AS metal
              FROM ' . CJS_Inv_DB::t('stock_order_lines') . ' l
              INNER JOIN ' . CJS_Inv_DB::t('stock_orders') . ' s ON s.id = l.stock_order_id
              INNER JOIN ' . CJS_Inv_DB::t('items') . ' i ON i.id = l.item_id
@@ -1517,18 +1782,26 @@ class CJS_Inv_Demands {
 
     private static function stock_row(array $l, array $r, $open, array $split) {
         $lid = (int) $l['line_id'];
+        $praba = null;
+        $at = $open;
+        if (!empty($r['metal']) && CJS_Inv_Flow::line_rules($r)['has_fineness']) {
+            $praba = CJS_Inv_Flow::clean_praba($l['item_praba'] ?? null) ?? CJS_Inv_Flow::PRABA_REF;
+            $at = CJS_Inv_Flow::ceil3(CJS_Inv_Flow::requirement_raw($open, $praba, CJS_Inv_Flow::category_rules((int) $l['category_id'])));
+        }
         return [
             'id' => 'line-' . $lid,
             'stock_line_id' => $lid,
             'order' => ['id' => 0, 'number' => ''],
             'order_item_id' => null,
-            'qty' => $open,
+            'qty' => $at,
             'allocated' => 0.0,
-            'missing' => $open,
-            'missing_at_default' => $open,
+            'missing' => $at,
+            'missing_at_default' => $at,
             'status' => 'waiting',
             'state' => 'open',
             'item_name' => CJS_Inv_Flow::line_name($r),
+            'metal' => $praba !== null ? (string) $r['metal'] : null,
+            'entered' => $praba !== null ? ['qty' => round($open, 4), 'praba' => $praba, 'at' => $at] : null,
             'allocations' => [],
             'pieces' => $split['line'][$lid] ?? [],
             'note' => $l['line_note'],
@@ -1541,8 +1814,8 @@ class CJS_Inv_Demands {
                 'item_id' => (int) $l['item_id'],
                 'item_name' => (string) $l['item_name'],
                 'qty' => $open,
-                'fineness' => null,
-                'at_ref' => $open,
+                'fineness' => $praba,
+                'at_ref' => $at,
                 'placed' => (int) $l['in_cart'] > 0 || (float) $l['qty_received'] > 0,
             ]],
             'unordered' => 0.0,
@@ -1616,7 +1889,7 @@ class CJS_Inv_Demands {
         }
         $parts = CJS_Inv_Stock_Orders::ordered_parts($rows);
         return array_values(array_filter($rows, function ($r) use ($parts) {
-            return (float) CJS_Inv_Stock_Orders::parts_fields($r, $parts)['unordered'] > CJS_Inv_Flow::EPS;
+            return !CJS_Inv_Flow::line_frozen($r) && (float) CJS_Inv_Stock_Orders::parts_fields($r, $parts)['unordered'] > CJS_Inv_Flow::EPS;
         }));
     }
 
@@ -1637,6 +1910,9 @@ class CJS_Inv_Demands {
         $count = 0;
         $linked = [];
         foreach ($rows as $r) {
+            if (CJS_Inv_Flow::line_frozen($r)) {
+                continue;
+            }
             if ((int) $r['linked'] === 1) {
                 $linked[] = $r;
             } else {
@@ -1651,7 +1927,7 @@ class CJS_Inv_Demands {
                 }
             }
         }
-        return $count;
+        return $count + CJS_Inv_Needs::open_count();
     }
 
     public static function assign($demand_id, array $opts) {
@@ -1662,6 +1938,9 @@ class CJS_Inv_Demands {
         $rules = CJS_Inv_Flow::rules((int) $demand['item_id']);
         if ($rules['auto_assign']) {
             return new WP_Error('cjs_invalid', __('Stock for this category is assigned automatically by the queue.', 'custom-jewelry-system'));
+        }
+        if (empty($opts['replace_allocation_id']) && CJS_Inv_Flow::line_frozen($demand)) {
+            return new WP_Error('cjs_invalid', __('This line is frozen by order status. Stock can be assigned once the order status allows it.', 'custom-jewelry-system'));
         }
         if (!empty($opts['piece_id'])) {
             $piece = CJS_Inv_Stock::piece((int) $opts['piece_id']);

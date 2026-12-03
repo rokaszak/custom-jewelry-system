@@ -33,7 +33,7 @@ export function OrderBadges({ order, showKit = true }) {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {order.custom_deadline && <Tone tone="warning">Sutartas gamybos terminas {order.custom_deadline}</Tone>}
-      {offers.map((o) => <Tone key={o.category_id} tone="accent">Klientas pasirinko: {o.name}</Tone>)}
+      {offers.map((o) => <Tone key={o.category_id} tone="default">Klientas pasirinko: {o.name} ({o.complete ? 'Complete' : 'In Progress'})</Tone>)}
       {methods.map((m, i) => <ShippingBadge key={`${m.method_id || ''}${i}`} method={m} />)}
     </div>
   )
@@ -96,7 +96,7 @@ export default function OrderPanel({ orderId, embedded, onChanged }) {
     <div className="@container">
       <div className={cx('grid items-start gap-4 @4xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]', embedded ? 'p-0' : 'p-3 sm:p-4')}>
         <Section title="Inventorius" className="min-w-0">
-          <InventoryLines locked={!!o.locked} orderId={o.id} orderNumber={o.number} lineItems={o.line_items} demands={o.demands} warnings={o.warnings} history={o.returnable_history} onChanged={refresh} comment={o.casting_notes || ''} />
+          <InventoryLines locked={!!o.locked} orderId={o.id} orderNumber={o.number} lineItems={o.line_items} demands={o.demands} needs={o.needs} warnings={o.warnings} history={o.returnable_history} onChanged={refresh} comment={o.casting_notes || ''} />
         </Section>
         <div className="flex min-w-0 flex-col gap-4">
           {!embedded && <ProductOptions items={o.line_items} order={o} />}

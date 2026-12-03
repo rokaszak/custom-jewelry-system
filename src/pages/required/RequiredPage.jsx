@@ -104,7 +104,7 @@ function Group({ group, selection, expanded, onExpand, onAssign, onRemove, onOpe
         <div className="flex flex-wrap items-center gap-1.5">
           {missing > 0 && <Tone tone="danger">{fineQty(missing, group.unit, fineness)} missing</Tone>}
           {group.not_ordered > 0 && group.not_ordered < group.missing && <Tone tone="danger">{fineQty(notOrdered, group.unit, fineness)} not ordered</Tone>}
-          {group.free > 0 && <Tone tone="success">{qty(group.free, group.unit)} in stock</Tone>}
+          {group.free > 0 && <Tone tone="success">{fineQty(group.free, group.unit, fineness)} in stock</Tone>}
         </div>
         <IconButton icon={expanded ? ChevronUp : ChevronDown} label={expanded ? 'Hide order lines' : 'Show order lines'} variant="secondary" onPress={onExpand} />
       </div>

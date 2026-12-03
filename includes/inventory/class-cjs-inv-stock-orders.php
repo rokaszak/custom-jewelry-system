@@ -412,6 +412,8 @@ class CJS_Inv_Stock_Orders {
                     'order' => $labels[(int) $r['order_id']] ?? ['id' => (int) $r['order_id'], 'number' => (string) $r['order_id']],
                     'order_item_id' => $r['order_item_id'] !== null ? (int) $r['order_item_id'] : null,
                     'qty' => (float) $r['qty'],
+                    'metal' => !empty($r['metal']) ? (string) $r['metal'] : null,
+                    'entered' => CJS_Inv_Demands::entered($r),
                     'allocated' => (float) $r['qty_allocated'],
                     'missing' => max(0, round((float) $r['qty'] - (float) $r['qty_allocated'], 4)),
                     'state' => $r['state'],
@@ -604,7 +606,7 @@ class CJS_Inv_Stock_Orders {
             $patterns = [];
             $formats = [
                 'covered' => ['Covered from stock, no longer waiting for stock order #%s'],
-                'relinked' => ['Needs stock again, back on stock order #%1$s for %2$s %3$s at %4$s', 'Needs stock again, back on stock order #%1$s for %2$s %3$s'],
+                'relinked' => ['Needs stock again, back on stock order #%1$s for %2$s %3$s · %4$s', 'Needs stock again, back on stock order #%1$s for %2$s %3$s at %4$s', 'Needs stock again, back on stock order #%1$s for %2$s %3$s'],
                 'removed' => ['Removed from stock order #%s by hand'],
             ];
             foreach ($formats as $kind => $list) {
@@ -798,7 +800,7 @@ class CJS_Inv_Stock_Orders {
             $unordered = round($unordered - $take, 4);
             $unit = CJS_Inv_Catalog::unit_label($d['unit_id']);
             self::link_log($d, (int) $l['stock_order_id'], 'relinked', $praba !== null
-                ? sprintf(__('Needs stock again, back on stock order #%1$s for %2$s %3$s at %4$s', 'custom-jewelry-system'), $l['number'], CJS_Inv_DB::fmt($take), $unit, CJS_Inv_DB::fmt(CJS_Inv_Flow::PRABA_REF))
+                ? sprintf(__('Needs stock again, back on stock order #%1$s for %2$s %3$s · %4$s', 'custom-jewelry-system'), $l['number'], CJS_Inv_DB::fmt($take), $unit, CJS_Inv_DB::fmt(CJS_Inv_Flow::PRABA_REF))
                 : sprintf(__('Needs stock again, back on stock order #%1$s for %2$s %3$s', 'custom-jewelry-system'), $l['number'], CJS_Inv_DB::fmt($take), $unit));
             $done++;
         }
@@ -1419,7 +1421,7 @@ class CJS_Inv_Stock_Orders {
             CJS_Inv_Stock::log('demand', (int) $r['item_id'], 0, [
                 'order_id' => (int) $r['order_id'],
                 'demand_id' => (int) $r['id'],
-                'note' => sprintf(__('Stock order #%1$s is fully received but this line still misses %2$s %3$s, so it is back in Required', 'custom-jewelry-system'), $r['number'], CJS_Inv_DB::fmt((float) $r['qty'] - (float) $r['qty_allocated']), CJS_Inv_Catalog::unit_label($r['unit_id'])),
+                'note' => sprintf(__('Stock order #%1$s is fully received but this line still misses %2$s %3$s, so it is back in Required', 'custom-jewelry-system'), $r['number'], CJS_Inv_DB::fmt((float) $r['qty'] - (float) $r['qty_allocated']), CJS_Inv_Catalog::unit_label($r['unit_id']) . (CJS_Inv_Flow::line_rules($r)['has_fineness'] ? ' · ' . CJS_Inv_DB::fmt(CJS_Inv_Flow::PRABA_REF) : '')),
             ]);
         }
         self::$order_state_cache = [];
@@ -1437,7 +1439,7 @@ class CJS_Inv_Stock_Orders {
         $out = [];
         foreach ($rows as $r) {
             $rules = CJS_Inv_Flow::line_rules($r);
-            if (!$rules['exists']) {
+            if (!$rules['exists'] || CJS_Inv_Flow::line_frozen($r)) {
                 continue;
             }
             $missing = (float) self::parts_fields($r, $parts)['unordered'];
@@ -1462,7 +1464,8 @@ class CJS_Inv_Stock_Orders {
         $orderable = self::orderable_rows($demand_ids);
         $seen = array_map(function ($r) { return (int) $r['id']; }, $orderable);
         foreach (array_diff($demand_ids, $seen) as $gone) {
-            $skipped[] = self::skipped_entry(CJS_Inv_Demands::row((int) $gone), (int) $gone, __('Nothing left to order: the line is covered, already on a stock order or closed.', 'custom-jewelry-system'));
+            $gone_row = CJS_Inv_Demands::row((int) $gone);
+            $skipped[] = self::skipped_entry($gone_row, (int) $gone, $gone_row && CJS_Inv_Flow::line_frozen($gone_row) ? __('Frozen by order status.', 'custom-jewelry-system') : __('Nothing left to order: the line is covered, already on a stock order or closed.', 'custom-jewelry-system'));
         }
         foreach ($orderable as $r) {
             $metal = CJS_Inv_Metals::of_line($r);
@@ -1558,12 +1561,15 @@ class CJS_Inv_Stock_Orders {
             }
             $link = 0;
             $open = $demand && $demand['state'] === 'open' && (float) $demand['qty_allocated'] < (float) $demand['qty'];
-            if ($open && CJS_Inv_Metals::same_stock($demand, (int) $item['id'])) {
+            $frozen = $open && CJS_Inv_Flow::line_frozen($demand);
+            if ($open && !$frozen && CJS_Inv_Metals::same_stock($demand, (int) $item['id'])) {
                 $link = (int) $demand['id'];
             } elseif ($demand) {
-                $skipped[] = self::skipped_entry($demand, (int) $demand['id'], $open
-                    ? sprintf(__('%s is not what this line needs, so it was added for stock.', 'custom-jewelry-system'), $item['name'])
-                    : __('This line no longer misses stock, so it was added for stock.', 'custom-jewelry-system'));
+                $skipped[] = self::skipped_entry($demand, (int) $demand['id'], $frozen
+                    ? __('This line is frozen by order status, so it was added for stock.', 'custom-jewelry-system')
+                    : ($open
+                        ? sprintf(__('%s is not what this line needs, so it was added for stock.', 'custom-jewelry-system'), $item['name'])
+                        : __('This line no longer misses stock, so it was added for stock.', 'custom-jewelry-system')));
             }
             $key = (int) $item['id'];
             if (!isset($groups[$key])) {

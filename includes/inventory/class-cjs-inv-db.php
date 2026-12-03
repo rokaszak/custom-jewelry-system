@@ -25,9 +25,10 @@ class CJS_Inv_DB {
         'demand_links',
         'discrepancies',
         'migration_map',
+        'needs',
     ];
 
-    const SCHEMA_VERSION = 10;
+    const SCHEMA_VERSION = 12;
     const SCHEMA_OPTION = 'cjs_inv_schema_version';
     const BACKOFF_OPTION = 'cjs_inv_schema_backoff';
     const BACKOFF_SECONDS = 3600;
@@ -210,6 +211,8 @@ class CJS_Inv_DB {
             qty decimal(14,4) NOT NULL DEFAULT 0,
             qty_allocated decimal(14,4) NOT NULL DEFAULT 0,
             qty_fineness decimal(7,2) DEFAULT NULL,
+            entered_qty decimal(14,4) DEFAULT NULL,
+            entered_praba decimal(7,2) DEFAULT NULL,
             state varchar(10) NOT NULL DEFAULT 'open',
             source varchar(20) NOT NULL DEFAULT 'manual',
             source_ref varchar(100) DEFAULT NULL,
@@ -360,6 +363,31 @@ class CJS_Inv_DB {
             KEY new_ref (new_type, new_id)
         ) ENGINE=InnoDB $c;";
 
+        $sql[] = "CREATE TABLE {$p}needs (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            order_id bigint(20) unsigned NOT NULL,
+            order_item_id bigint(20) unsigned DEFAULT NULL,
+            category_id bigint(20) unsigned NOT NULL,
+            conditions longtext,
+            label varchar(255) NOT NULL DEFAULT '',
+            qty decimal(14,4) NOT NULL DEFAULT 0,
+            unit_id bigint(20) unsigned NOT NULL DEFAULT 0,
+            scope varchar(10) NOT NULL DEFAULT 'product',
+            state varchar(10) NOT NULL DEFAULT 'open',
+            auto_match tinyint(1) NOT NULL DEFAULT 1,
+            demand_id bigint(20) unsigned DEFAULT NULL,
+            source varchar(20) NOT NULL DEFAULT 'manual',
+            source_ref varchar(100) DEFAULT NULL,
+            note text,
+            created_by bigint(20) unsigned NOT NULL DEFAULT 0,
+            created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY  (id),
+            KEY order_state (order_id, state),
+            KEY state_category (state, category_id),
+            KEY demand_id (demand_id)
+        ) ENGINE=InnoDB $c;";
+
         foreach ($sql as $statement) {
             dbDelta($statement);
         }
@@ -416,7 +444,7 @@ class CJS_Inv_DB {
 
     public static function missing_columns(array $only = []) {
         global $wpdb;
-        $need = ['items' => ['praba', 'metal'], 'demands' => ['category_id', 'metal'], 'movements' => ['link_mark'], 'stock_order_lines' => ['planned_identifiers']];
+        $need = ['items' => ['praba', 'metal'], 'demands' => ['category_id', 'metal', 'entered_qty', 'entered_praba'], 'movements' => ['link_mark'], 'stock_order_lines' => ['planned_identifiers']];
         if ($only) {
             $need = array_intersect_key($need, array_flip($only));
         }

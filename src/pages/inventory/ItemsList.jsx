@@ -9,6 +9,7 @@ import { CategoryIcon } from '../../components/icons'
 import { defaultFineness, fineQty, itemMissingAtDefault, money, qty } from '../../lib/format'
 import { BulkBar, Btn, Check, Dialog, Empty, Expand, Field, MultiFilter, NumberInput, fromInside, Pager, SelectAll, SelectField, SkBox, SkChip, SkeletonList, SkeletonRows, SkLine, skw, TextInput, Tone, cx, useConfirm, useSelection } from '../../components/ui'
 import CountForm from './CountForm'
+import { Highlight } from '../../lib/search'
 
 const STOCK = [
   { value: '', label: 'All stock levels' },
@@ -166,7 +167,7 @@ export default function ItemsList({ onOpen }) {
       <div className="cjs-card flex flex-wrap items-center gap-2 p-3">
         <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
           <Magnifier className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted" />
-          <TextInput value={search} onChange={(v) => { setSearch(v); setPage(1) }} placeholder="Search name or code" className="pl-8" />
+          <TextInput value={search} onChange={(v) => { setSearch(v); setPage(1) }} placeholder="Search name, code or details" className="pl-8" />
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Button size="sm" variant={!category ? 'primary' : 'tertiary'} onPress={() => pickCategory('')}>All</Button>
@@ -270,10 +271,10 @@ export default function ItemsList({ onOpen }) {
                       <Check checked={selection.isSelected(it.id)} onChange={() => selection.toggle(it.id)} ariaLabel={`Select ${it.name}`} />
                     </td>
                     <td>
-                      <div className="flex items-start gap-1.5 font-medium text-foreground"><span className="flex h-[19px] shrink-0 items-center text-muted"><CategoryIcon categoryId={it.category_id} className="size-4" /></span><span className="min-w-0">{it.name}</span></div>
+                      <div className="flex items-start gap-1.5 font-medium text-foreground"><span className="flex h-[19px] shrink-0 items-center text-muted"><CategoryIcon categoryId={it.category_id} className="size-4" /></span><span className="min-w-0"><Highlight text={it.name} query={term} /></span></div>
                       <div className="text-[11.5px] text-muted">
                         {categoryById[it.category_id]?.name}
-                        {it.code && ` · ${it.code}`}
+                        {it.code && <> · <Highlight text={it.code} query={term} /></>}
                       </div>
                     </td>
                     <td className="text-right tabular-nums">{qty(it.on_hand, it.unit)}</td>
@@ -294,8 +295,8 @@ export default function ItemsList({ onOpen }) {
               <li key={it.id}>
                 <button type="button" className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left" onClick={() => onOpen(it.id)}>
                   <div className="min-w-0">
-                    <div className="flex items-start gap-1.5 text-[13.5px] font-medium" title={it.name}><span className="flex h-5 shrink-0 items-center text-muted"><CategoryIcon categoryId={it.category_id} className="size-4" /></span><span className="line-clamp-2 min-w-0 break-words">{it.name}</span></div>
-                    <div className="text-[11.5px] text-muted">{categoryById[it.category_id]?.name}{it.code && ` · ${it.code}`}</div>
+                    <div className="flex items-start gap-1.5 text-[13.5px] font-medium" title={it.name}><span className="flex h-5 shrink-0 items-center text-muted"><CategoryIcon categoryId={it.category_id} className="size-4" /></span><span className="line-clamp-2 min-w-0 break-words"><Highlight text={it.name} query={term} /></span></div>
+                    <div className="text-[11.5px] text-muted">{categoryById[it.category_id]?.name}{it.code && <> · <Highlight text={it.code} query={term} /></>}</div>
                     <div className="mt-1"><StockBadges item={it} properties={false} /></div>
                   </div>
                   <div className="shrink-0 text-right">

@@ -20,6 +20,18 @@ function ToastCard({ t }) {
       <div className="cjs-toast-head">
         <Icon className="cjs-toast-icon" aria-hidden="true" />
         <div className="cjs-toast-title">{t.title}</div>
+        {t.action && (
+          <button
+            type="button"
+            className="cjs-toast-action"
+            onClick={() => {
+              dismissToast(t.id)
+              t.action.onPress()
+            }}
+          >
+            {t.action.label}
+          </button>
+        )}
         {t.description && (
           <button type="button" className={`cjs-toast-btn${open ? ' is-open' : ''}`} aria-label={open ? 'Hide details' : 'Show details'} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
             <ChevronDown aria-hidden="true" />
@@ -44,7 +56,7 @@ export default function ToastHost({ container }) {
   const list = useSyncExternalStore(subscribe, getToasts)
   if (!list.length) return null
   const node = (
-    <div className="cjs-toasts" aria-live="polite">
+    <div className="cjs-toasts" aria-live="polite" data-react-aria-top-layer="true">
       {[...list].reverse().map((t) => (
         <ToastCard key={t.id} t={t} />
       ))}

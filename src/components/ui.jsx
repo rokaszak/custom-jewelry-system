@@ -125,6 +125,34 @@ export const NumberInput = forwardRef(function NumberInput({ value, onChange, si
   )
 })
 
+export function parseDecimal(v) {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  const s = String(v).replace(/[\s ]/g, '')
+  if (!/^\d*[.,]?\d*$/.test(s) || !/\d/.test(s)) return null
+  const n = Number(s.replace(',', '.'))
+  return Number.isFinite(n) ? n : null
+}
+
+export const DecimalInput = forwardRef(function DecimalInput({ value, onChange, size, className, invalid, ...rest }, ref) {
+  const text = value ?? ''
+  const bad = invalid || (String(text).trim() !== '' && parseDecimal(text) === null)
+  return (
+    <input
+      ref={ref}
+      type="text"
+      inputMode="decimal"
+      autoComplete="off"
+      className={cx('input cjs-native-input tabular-nums', size === 'sm' && 'cjs-sm', className)}
+      value={text}
+      data-invalid={bad ? 'true' : undefined}
+      aria-invalid={bad ? true : undefined}
+      onChange={(e) => onChange && onChange(e.target.value)}
+      {...rest}
+    />
+  )
+})
+
 function toCalendarDate(v) {
   if (!v || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null
   try {

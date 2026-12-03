@@ -1,14 +1,22 @@
 import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useInfiniteQuery, useQuery, keepPreviousData } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query'
 import { ComboBox, Header, Input, ListBox, Spinner } from '@heroui/react'
 import { ComboBoxStateContext } from 'react-aria-components/ComboBox'
 import { ChevronDown, ChevronLeft, ChevronRight, Plus, Xmark } from '@gravity-ui/icons'
-import { get, itemSuggestions } from '../lib/api'
+import { get, itemSuggestions, onWrite } from '../lib/api'
 import { useCatalog, useDebounced } from '../lib/hooks'
-import { PRABA_REF, grams3, qty } from '../lib/format'
+import { Highlight } from '../lib/search'
+import { canSuggestLocally, localSuggest } from '../lib/itemIndex'
+import { at999, qty } from '../lib/format'
 import ItemDialog from './ItemDialog'
 import { NoBubble, SkBox, SkLine, cx, skw } from './ui'
 import { CategoryIcon } from './icons'
+
+const INDEX_KEY = ['item-index']
+const indexClients = new Set()
+onWrite(() => {
+  indexClients.forEach((c) => c.invalidateQueries({ queryKey: INDEX_KEY }))
+})
 
 export function stockTone(it) {
   const free = Number(it?.free || 0)
@@ -24,12 +32,47 @@ export function stockText(it) {
   return 'None in stock'
 }
 
-function PickerInput({ openOnFocus, ...props }) {
+function PickerInput({ openOnFocus, pickedAt, firstKey, busy, onPick, onEscape, onBlurred, ...props }) {
   const state = use(ComboBoxStateContext)
+  const isOpen = !!state?.isOpen
+  const collection = state?.collection
+  const focusedKey = state?.selectionManager?.focusedKey ?? null
+  const pending = useRef(false)
+  useEffect(() => {
+    if (!state || !state.isOpen || !firstKey || !collection || !collection.getItem(firstKey)) return
+    if (focusedKey !== null && collection.getItem(focusedKey)) return
+    state.selectionManager.setFocusedKey(firstKey)
+  }, [firstKey, isOpen, collection, focusedKey])
+  useEffect(() => {
+    if (!pending.current || busy) return
+    pending.current = false
+    if (!firstKey || !onPick) return
+    onPick(firstKey)
+    if (state && state.isOpen) state.close()
+  }, [busy, firstKey])
   const open = () => {
     if (state && !state.isOpen) state.open(null, 'manual')
   }
-  return <Input {...props} onClick={open} onChange={open} onFocus={openOnFocus ? open : undefined} />
+  const focusOpen = () => {
+    if (pickedAt && Date.now() - pickedAt.current < 600) return
+    open()
+  }
+  const keyDownCapture = (e) => {
+    if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+    if (!busy || !String(e.currentTarget.value || '').trim()) return
+    e.preventDefault()
+    e.stopPropagation()
+    pending.current = true
+  }
+  const keyDown = (e) => {
+    if (e.key === 'Escape') pending.current = false
+    if (e.key === 'Escape' && onEscape && onEscape(isOpen)) e.stopPropagation()
+  }
+  const blur = (e) => {
+    pending.current = false
+    if (onBlurred) onBlurred(e)
+  }
+  return <Input {...props} onClick={open} onChange={open} onFocus={openOnFocus ? focusOpen : undefined} onKeyDownCapture={keyDownCapture} onKeyDown={keyDown} onBlur={blur} />
 }
 
 function withMetalRows(items, categoryId) {
@@ -47,16 +90,30 @@ function withMetalRows(items, categoryId) {
   return [...out, ...items]
 }
 
-function ItemRow({ it, categoryId }) {
+function AnyPraba() {
+  return <span className="ml-1.5 inline-flex items-center bg-surface-secondary px-1.5 py-px align-middle text-[11px] font-medium text-muted">any praba</span>
+}
+
+function ItemRow({ it, categoryId, query, hideStock, anyPraba }) {
   if (it.metalRow) {
+    if (hideStock) {
+      return (
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <span className="flex h-[22px] w-4 shrink-0 items-center text-muted"><CategoryIcon categoryId={categoryId ?? it.category_id} className="size-4" /></span>
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-0.5">
+            <div className="break-words text-[13px] font-semibold leading-snug"><Highlight text={it.name} query={query} />{anyPraba && <AnyPraba />}</div>
+          </div>
+        </div>
+      )
+    }
     const mf = Number(it.metal_free || 0)
     return (
       <div className="flex min-w-0 flex-1 items-start gap-2">
         <span className="flex h-[22px] w-4 shrink-0 items-center text-muted"><CategoryIcon categoryId={categoryId ?? it.category_id} className="size-4" /></span>
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-0.5">
-          <div className="break-words text-[13px] font-semibold leading-snug">{it.name}</div>
+          <div className="break-words text-[13px] font-semibold leading-snug"><Highlight text={it.name} query={query} />{anyPraba && <AnyPraba />}</div>
           <div className="text-[11.5px] leading-snug">
-            <span className={`tabular-nums ${mf > 0 ? 'text-success-strong' : 'text-muted'}`}>{mf > 0 ? `${grams3(mf, it.unit)} at ${PRABA_REF} in stock` : 'None in stock'}</span>
+            <span className={`tabular-nums ${mf > 0 ? 'text-success-strong' : 'text-muted'}`}>{mf > 0 ? `${at999(mf, it.unit)} in stock` : 'None in stock'}</span>
             <span className="text-muted"> · Enter praba and weight</span>
           </div>
         </div>
@@ -67,11 +124,11 @@ function ItemRow({ it, categoryId }) {
     <div className="flex min-w-0 flex-1 items-start gap-2">
       <span className="flex h-[22px] w-4 shrink-0 items-center text-muted"><CategoryIcon categoryId={categoryId ?? it.category_id} className="size-4" /></span>
       <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-0.5">
-        <div className="break-words text-[13px] font-medium leading-snug">{it.name}</div>
-        {(it.code || it.free !== undefined) && (
+        <div className="break-words text-[13px] font-medium leading-snug"><Highlight text={it.name} query={query} /></div>
+        {(it.code || (it.free !== undefined && !hideStock)) && (
           <div className="flex flex-wrap items-center gap-x-2 text-[11.5px] leading-snug">
-            {it.free !== undefined && <span className={`tabular-nums ${stockTone(it)}`}>{stockText(it)}</span>}
-            {it.code && <span className="text-muted">{it.code}</span>}
+            {it.free !== undefined && !hideStock && <span className={`tabular-nums ${stockTone(it)}`}>{stockText(it)}</span>}
+            {it.code && <span className="text-muted"><Highlight text={it.code} query={query} /></span>}
           </div>
         )}
       </div>
@@ -285,8 +342,12 @@ export default function ItemPicker({
   loading: outerLoading,
   emptyText,
   flip = true,
+  hideStock,
+  clearOnEmpty,
+  generalMetals,
 }) {
   const { catalog, categoryById } = useCatalog()
+  const qc = useQueryClient()
   const [input, setInput] = useState(value?.name || '')
   const [creating, setCreating] = useState(false)
   const [seed, setSeed] = useState('')
@@ -295,10 +356,20 @@ export default function ItemPicker({
   const [openField, setOpenField] = useState(null)
   const [inStock, setInStock] = useState(false)
   const picked = useRef('')
+  const pickedAt = useRef(0)
   const listRef = useRef(null)
+  const typedClear = useRef(false)
+  const lastPick = useRef(null)
+  const cleared = useRef(null)
+  const live = useRef({ input: '', value: null })
   useEffect(() => {
+    if (typedClear.current && !value) {
+      typedClear.current = false
+      return
+    }
+    typedClear.current = false
     setInput(value?.name || '')
-  }, [value?.id])
+  }, [value?.id, value?.name])
 
   const locked = Number(categoryId) > 0
   const cat = locked ? Number(categoryId) : browseCat
@@ -345,6 +416,30 @@ export default function ItemPicker({
   const term = useDebounced(searchText, 200)
   const filters = useMemo(() => ({ ...(onlyPerPiece ? { per_piece: true } : {}), ...(scope || {}) }), [onlyPerPiece, JSON.stringify(scope || {})])
   const wantItems = !itemsOnType || !!searchText || filtering
+  useEffect(() => {
+    indexClients.add(qc)
+  }, [qc])
+  const idxQ = useQuery({
+    queryKey: INDEX_KEY,
+    queryFn: ({ signal }) => get('items/index', undefined, { signal }),
+    staleTime: 300_000,
+    gcTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: 0,
+  })
+  const idx = idxQ.data
+  const idxPending = idxQ.isPending
+  const localOk = !!idx && idx.complete === true && Array.isArray(idx.items) && !hasFf && canSuggestLocally(filters)
+  const pageKey = `${searchText}|${cat}|${inStock ? 1 : 0}|${JSON.stringify(filters)}`
+  const [more, setMore] = useState({ k: '', n: 1 })
+  const localPages = more.k === pageKey ? more.n : 1
+  const local = useMemo(() => {
+    if (!localOk || !wantItems) return null
+    return localSuggest(idx, { search: searchText, categoryId: cat, filters, inStock, perCategory: cat ? PAGE * localPages : 0 })
+  }, [localOk, wantItems, idx, searchText, cat, filters, inStock, localPages])
+  const miss = !!local && !!searchText && Number(local.total) === 0
+  const serverMode = !localOk || miss
+  const shownTerm = serverMode ? term : searchText
   const q = useInfiniteQuery({
     queryKey: ['item-suggest', term, cat || 0, JSON.stringify(filters), ffJson, inStock ? 1 : 0],
     queryFn: ({ pageParam, signal }) => itemSuggestions({
@@ -358,15 +453,26 @@ export default function ItemPicker({
     }, { signal }),
     initialPageParam: 0,
     getNextPageParam: (last) => (last?.has_more ? Number(last.offset || 0) + PAGE : undefined),
-    enabled: wantItems,
+    enabled: wantItems && !idxPending && serverMode,
     placeholderData: keepPreviousData,
     staleTime: 0,
   })
-  const pages = q.data?.pages || []
+  const pages = useMemo(() => (serverMode ? q.data?.pages || [] : local ? [local] : []), [serverMode, q.data, local])
+  const hasMore = serverMode ? !!q.hasNextPage : !!local?.has_more
+  const fetchingMore = serverMode && q.isFetchingNextPage
+  const refreshed = useRef(false)
+  useEffect(() => {
+    if (!miss || refreshed.current || !q.data || q.isPlaceholderData || term !== searchText) return
+    if (Number(q.data.pages?.[0]?.total || 0) > 0) {
+      refreshed.current = true
+      qc.invalidateQueries({ queryKey: INDEX_KEY })
+    }
+  }, [miss, q.data, q.isPlaceholderData, term, searchText])
   const total = Number(pages[0]?.total || 0)
   const loaded = cat ? pages.reduce((n, p) => n + (p.sections?.[0]?.items || []).length, 0) : 0
-  const sections = useMemo(() => {
-    if (!wantItems || !pages.length) return []
+  const built = useMemo(() => {
+    const none = { list: [], hidden: 0, added: 0 }
+    if (!wantItems || !pages.length) return none
     let list
     if (cat) {
       const first = pages[0].sections?.[0]
@@ -374,22 +480,40 @@ export default function ItemPicker({
     } else {
       list = pages[0].sections || []
     }
-    if (hideItem) list = list.map((s) => ({ ...s, items: s.items.filter((it) => !hideItem(it, Number(it.category_id || s.category_id), term)) }))
-    if (metalRows) list = list.map((s) => ({ ...s, items: withMetalRows(s.items, s.category_id) }))
+    let hidden = 0
+    let added = 0
+    if (hideItem) list = list.map((s) => ({ ...s, items: s.items.filter((it) => !hideItem(it, Number(it.category_id || s.category_id), shownTerm)) }))
+    if (metalRows || generalMetals) {
+      list = list.map((s) => {
+        const items = withMetalRows(s.items, s.category_id)
+        added += items.length - s.items.length
+        return { ...s, items, added: items.length - s.items.length }
+      })
+    }
+    if (generalMetals) {
+      list = list.map((s) => {
+        const items = s.items.filter((it) => it.metalRow || !it.metal)
+        hidden += s.items.length - items.length
+        return { ...s, items, hidden: s.items.length - items.length }
+      })
+    }
     list = list.filter((s) => s.items.length > 0)
-    if (itemsTitle && !cat && list.length) return [{ category_id: null, name: itemsTitle, total: 0, flat: true, items: list.flatMap((s) => s.items.map((it) => (it.category_id ? it : { ...it, category_id: s.category_id }))) }]
-    return list
-  }, [q.data, cat, metalRows, hideItem, itemsTitle, wantItems, term])
+    if (itemsTitle && !cat && list.length) list = [{ category_id: null, name: itemsTitle, total: 0, flat: true, items: list.flatMap((s) => s.items.map((it) => (it.category_id ? it : { ...it, category_id: s.category_id }))) }]
+    return { list, hidden, added }
+  }, [pages, cat, metalRows, generalMetals, hideItem, itemsTitle, wantItems, shownTerm])
+  const sections = built.list
   const extras = useMemo(() => (extraSections ? extraSections(searchText, { categoryId: cat || 0, fieldFilters: hasFf }) : []), [extraSections, searchText, cat, hasFf])
-  const itemsLoading = wantItems && (!q.data || q.isPlaceholderData || term !== searchText)
+  const itemsLoading = wantItems && (idxPending || (serverMode && (!q.data || q.isPlaceholderData || term !== searchText)))
 
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0
-  }, [cat, ffJson, inStock, term])
+  }, [cat, ffJson, inStock, shownTerm])
   useEffect(() => {
     const el = listRef.current
-    if (el && q.hasNextPage && !q.isFetchingNextPage && !q.isPlaceholderData && el.scrollHeight <= el.clientHeight + 160) q.fetchNextPage()
-  }, [q.data, q.hasNextPage, q.isFetchingNextPage, q.isPlaceholderData])
+    if (!el || !hasMore || fetchingMore || el.scrollHeight > el.clientHeight + 160) return
+    if (!serverMode) setMore({ k: pageKey, n: localPages + 1 })
+    else if (!q.isPlaceholderData) q.fetchNextPage()
+  }, [pages, hasMore, fetchingMore, q.isPlaceholderData])
 
   const byId = useMemo(() => {
     const map = new Map()
@@ -398,6 +522,15 @@ export default function ItemPicker({
   }, [sections])
   const extraById = useMemo(() => new Map(extras.flatMap((s) => s.entries.map((e) => [String(e.id), e]))), [extras])
   const showSelected = !!(value?.id && value?.name && !byId.has(String(value.id)) && !extraById.has(String(value.id)))
+  const anyRows = extras.some((s) => s.entries.length > 0) || sections.some((s) => s.items.length > 0)
+  const firstKey = useMemo(() => {
+    if (!searchText || outerLoading) return null
+    for (const s of extras) for (const e of s.entries) return String(e.id)
+    if (itemsLoading) return null
+    for (const s of sections) for (const it of s.items) return String(it.id)
+    return null
+  }, [searchText, outerLoading, extras, itemsLoading, sections])
+  const busy = !!outerLoading || (wantItems && (!!searchText || filtering) && (idxPending || (serverMode && (term !== searchText || (q.isFetching && !q.isFetchingNextPage)))))
 
   const pickCategory = (id) => {
     setBrowseCat(id)
@@ -415,7 +548,9 @@ export default function ItemPicker({
     setInStock(false)
   }
   const loadMore = () => {
-    if (q.hasNextPage && !q.isFetchingNextPage) q.fetchNextPage()
+    if (!hasMore || fetchingMore) return
+    if (!serverMode) setMore({ k: pageKey, n: localPages + 1 })
+    else q.fetchNextPage()
   }
   const onScroll = (e) => {
     const el = e.currentTarget
@@ -424,7 +559,54 @@ export default function ItemPicker({
 
   const type = (v) => {
     setInput(v)
-    if (clearOnType && value && v !== value.name && v !== picked.current) onChange(null)
+    if (clearOnType && value && v !== value.name && v !== picked.current) {
+      const prev = lastPick.current
+      cleared.current = { value, full: prev && String(prev.id) === String(value.id) ? prev : null }
+      typedClear.current = true
+      onChange(null)
+    } else if (clearOnEmpty && value && v.trim() === '') {
+      typedClear.current = true
+      onChange(null)
+    }
+  }
+
+  const escape = (wasOpen) => {
+    const c = cleared.current
+    if (c && !value) {
+      cleared.current = null
+      pickedAt.current = Date.now()
+      if (c.full && c.full.kind === 'extra' && onPickExtra) {
+        picked.current = c.full.obj.label
+        lastPick.current = c.full
+        onPickExtra(c.full.obj)
+        setInput(c.full.obj.label)
+      } else {
+        const obj = c.full ? c.full.obj : c.value
+        picked.current = obj.name
+        onChange(obj)
+        setInput(obj.name || '')
+      }
+      return true
+    }
+    const shown = value?.name || ''
+    if (input !== shown) {
+      setInput(shown)
+      return true
+    }
+    return wasOpen
+  }
+
+  live.current = { input, value }
+  const blurred = (e) => {
+    const el = e?.target
+    const to = e?.relatedTarget
+    if (to && typeof to.closest === 'function' && to.closest('[role="listbox"], [data-slot="combo-box-popover"]')) return
+    setTimeout(() => {
+      if (el && document.activeElement === el) return
+      cleared.current = null
+      const { input: now, value: v } = live.current
+      if (!clearOnType && v && v.name && now !== v.name) setInput(v.name)
+    }, 60)
   }
 
   const startCreate = () => {
@@ -437,15 +619,25 @@ export default function ItemPicker({
     const k = String(key)
     if (k.startsWith('__')) return
     const extra = extraById.get(k)
+    cleared.current = null
     if (extra) {
+      pickedAt.current = Date.now()
       picked.current = extra.label
+      lastPick.current = { kind: 'extra', id: k, obj: extra }
       if (onPickExtra) onPickExtra(extra)
       setInput(extra.label)
       return
     }
-    const it = byId.get(k) || (value && String(value.id) === k ? value : null)
+    if (value && String(value.id) === k) {
+      pickedAt.current = Date.now()
+      setInput(value.name || '')
+      return
+    }
+    const it = byId.get(k)
     if (it) {
+      pickedAt.current = Date.now()
       picked.current = it.name
+      lastPick.current = { kind: 'item', id: k, obj: it }
       onChange(it)
       setInput(it.name)
     }
@@ -454,7 +646,9 @@ export default function ItemPicker({
   const empty = emptyText ? emptyText(searchText, filtering) : searchText ? `No items match “${searchText}”.` : filtering ? 'No items match these filters.' : 'No items yet.'
   const categories = (catalog.categories || []).filter((c) => !c.archived)
   const fieldOpen = catFields.find((f) => f.id === openField) || null
-  const footerText = cat && total > 0 ? `${Math.min(loaded, total)} of ${total}` : ''
+  const shownLoaded = generalMetals ? Math.max(0, loaded - built.hidden + built.added) : loaded
+  const shownTotal = generalMetals ? Math.max(shownLoaded, total - built.hidden + built.added) : total
+  const footerText = cat && shownTotal > 0 ? `${Math.min(shownLoaded, shownTotal)} of ${shownTotal}` : ''
 
   return (
     <NoBubble>
@@ -471,10 +665,10 @@ export default function ItemPicker({
         isDisabled={isDisabled}
       >
         <ComboBox.InputGroup>
-          <PickerInput placeholder={placeholder} autoFocus={autoFocus} openOnFocus={openOnFocus} />
-          <ComboBox.Trigger />
+          <PickerInput placeholder={placeholder} autoFocus={autoFocus} openOnFocus={openOnFocus} pickedAt={pickedAt} firstKey={firstKey} busy={busy} onPick={select} onEscape={escape} onBlurred={blurred} />
+          <ComboBox.Trigger>{busy ? <Spinner size="sm" aria-label="Loading" /> : undefined}</ComboBox.Trigger>
         </ComboBox.InputGroup>
-        <ComboBox.Popover placement="bottom start" shouldFlip={flip} className="flex h-[460px] w-(--trigger-width) min-w-[min(460px,calc(100vw-16px))] max-w-[calc(100vw-16px)] flex-col !overflow-hidden">
+        <ComboBox.Popover placement="bottom start" shouldFlip={flip} className="flex h-[460px] w-(--trigger-width) !min-w-[min(460px,calc(100vw-16px))] max-w-[calc(100vw-16px)] flex-col !overflow-hidden">
           <div className="flex shrink-0 flex-col gap-1.5 border-b border-separator bg-overlay py-2" onMouseDown={keepFocus}>
             {!locked && (
               <ChipSlider watch={cat}>
@@ -501,7 +695,7 @@ export default function ItemPicker({
                     <span>Clear filters</span>
                   </FilterChip>
                 )}
-                <FilterChip active={inStock} onClick={() => setInStock((v) => !v)}>In stock</FilterChip>
+                {!hideStock && <FilterChip active={inStock} onClick={() => setInStock((v) => !v)}>In stock</FilterChip>}
                 {catFields.map((f) => {
                   const keys = ff[f.id] || []
                   const names = f.options.filter((o) => keys.includes(o.key)).map((o) => o.label)
@@ -525,6 +719,7 @@ export default function ItemPicker({
             )}
           </div>
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain" onScroll={onScroll}>
+            {showSelected && !anyRows && !outerLoading && !itemsLoading && <div className="px-3 py-3 text-[13px] text-muted">{empty}</div>}
             <ListBox renderEmptyState={() => <div className="px-3 py-3 text-[13px] text-muted">{empty}</div>}>
               {outerLoading ? (
                 <SkeletonItems />
@@ -544,41 +739,41 @@ export default function ItemPicker({
                     <SkeletonItems />
                   ) : (
                     <>
-                      {showSelected && (
-                        <ListBox.Section key="__selected" id="__selected">
-                          <SectionHeader>Selected</SectionHeader>
-                          <ListBox.Item key={String(value.id)} id={String(value.id)} textValue={value.name}>
-                            <ItemRow it={value} />
-                          </ListBox.Item>
-                        </ListBox.Section>
-                      )}
                       {sections.map((s) => {
-                        const shown = s.items.filter((i) => !i.metalRow).length
-                        const more = !cat && !s.flat && s.total > shown
+                        const shown = generalMetals ? s.items.length : s.items.filter((i) => !i.metalRow).length
+                        const sTotal = generalMetals ? Math.max(shown, Number(s.total || 0) - Number(s.hidden || 0) + Number(s.added || 0)) : s.total
+                        const more = !cat && !s.flat && sTotal > shown
                         return (
                           <ListBox.Section key={s.flat ? '__items' : `c${s.category_id}`} id={s.flat ? '__items' : `c${s.category_id}`}>
                             <SectionHeader
                               categoryId={s.category_id}
                               aside={more && !locked ? (
-                                <button type="button" className="cursor-pointer text-accent hover:underline" onMouseDown={keepFocus} onClick={() => pickCategory(Number(s.category_id))}>{`See all ${s.total}`}</button>
+                                <button type="button" className="cursor-pointer text-accent hover:underline" onMouseDown={keepFocus} onClick={() => pickCategory(Number(s.category_id))}>{`See all ${sTotal}`}</button>
                               ) : null}
                             >
                               {s.name}
                             </SectionHeader>
                             {s.items.map((it) => (
                               <ListBox.Item key={String(it.id)} id={String(it.id)} textValue={it.name}>
-                                <ItemRow it={it} categoryId={s.flat ? it.category_id : s.category_id} />
+                                <ItemRow it={it} categoryId={s.flat ? it.category_id : s.category_id} query={shownTerm} hideStock={hideStock} anyPraba={!!generalMetals} />
                               </ListBox.Item>
                             ))}
                           </ListBox.Section>
                         )
                       })}
+                      {showSelected && (
+                        <ListBox.Section key="__selected" id="__selected" aria-label="Selected" className="hidden">
+                          <ListBox.Item key={String(value.id)} id={String(value.id)} textValue={value.name} isDisabled className="hidden">
+                            {value.name}
+                          </ListBox.Item>
+                        </ListBox.Section>
+                      )}
                     </>
                   )}
                 </>
               )}
             </ListBox>
-            {q.isFetchingNextPage && (
+            {fetchingMore && (
               <div className="flex justify-center py-3" aria-label="Loading more">
                 <Spinner size="sm" />
               </div>

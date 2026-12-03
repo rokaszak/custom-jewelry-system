@@ -18,11 +18,11 @@ class CJS_Logger {
      * @param int $object_id ID of the object
      * @param array $details Additional details
      */
-    public static function log($action, $severity = 'info', $object_type = '', $object_id = null, $details = []) {
+    public static function log($action, $severity = 'info', $object_type = '', $object_id = null, $details = [], $allow_guest = false) {
         global $wpdb;
         
         $user_id = get_current_user_id();
-        if (!$user_id) {
+        if (!$user_id && !$allow_guest) {
             return;
         }
         

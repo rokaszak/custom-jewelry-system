@@ -45,12 +45,13 @@ export function pinToast(id) {
 
 export function showToast(tone, title, opts = {}) {
   const id = ++seq
-  const duration = tone === 'success' ? SUCCESS_MS : DEFAULT_MS
+  const duration = Number(opts.duration) > 0 ? Number(opts.duration) : tone === 'success' ? SUCCESS_MS : DEFAULT_MS
   const item = {
     id,
     tone,
     title: String(title ?? ''),
     description: opts.description ? String(opts.description) : '',
+    action: opts.action && typeof opts.action.onPress === 'function' ? { label: String(opts.action.label || 'Undo'), onPress: opts.action.onPress } : null,
     duration,
     until: Date.now() + duration,
     pinned: false,

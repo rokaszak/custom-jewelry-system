@@ -5,7 +5,7 @@ import { toast } from '../../lib/toast'
 import { ArrowDownToLine, Check as CheckIcon, Comment, EllipsisVertical, Plus, ShoppingCart, TrashBin } from '@gravity-ui/icons'
 import { get, post, patch, del } from '../../lib/api'
 import { notifyError, useMediaQuery } from '../../lib/hooks'
-import { PRABA_REF, fineQty, money, qty } from '../../lib/format'
+import { PRABA_REF, fineQty, metalView, money, qty } from '../../lib/format'
 import { BackLink, BulkBar, Btn, Card, Check, CopyButton, DateInput, Dialog, Empty, Expand, Field, HexChip, IconButton, MoneyInput, Notice, NumberInput, Page, SelectAll, TextArea, TextInput, useConfirm, useSelection } from '../../components/ui'
 import ItemPicker from '../../components/ItemPicker'
 import { OrderLink } from '../../components/OrderLink'
@@ -203,12 +203,22 @@ function Demands({ line }) {
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
       <span className="text-muted">For</span>
-      {line.demands.map((d) => (
-        <span key={d.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          <OrderLink id={d.order.id} number={d.order.number} customer={d.order.customer} inList={d.order.in_list !== false} />
-          <span className="tabular-nums text-muted">{fineQty(d.qty, line.unit, fineness)}</span>
-        </span>
-      ))}
+      {line.demands.map((d) => {
+        const mv = fineness ? metalView({ ...d, unit: line.unit, fineness: true }) : null
+        return (
+          <span key={d.id} className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <OrderLink id={d.order.id} number={d.order.number} customer={d.order.customer} inList={d.order.in_list !== false} />
+            {mv ? (
+              <>
+                <span className="tabular-nums text-muted">{mv.name} {mv.amount}</span>
+                {mv.badge && <span className="bg-surface-secondary px-1.5 py-px text-[11.5px] font-medium text-foreground">{mv.badge}</span>}
+              </>
+            ) : (
+              <span className="tabular-nums text-muted">{fineQty(d.qty, line.unit, fineness)}</span>
+            )}
+          </span>
+        )
+      })}
     </div>
   )
 }

@@ -113,9 +113,9 @@ export default defineConfig({
     chunkSizeWarningLimit: 1500,
     manifest: 'manifest.json',
     rollupOptions: {
-      input: 'src/main.jsx',
+      input: { app: 'src/main.jsx', kit: 'src/kit.jsx' },
       output: {
-        entryFileNames: 'app-[hash].js',
+        entryFileNames: '[name]-[hash].js',
         chunkFileNames: 'chunks/[name]-[hash].js',
         assetFileNames: (info) => (info.names && info.names.some((n) => n.endsWith('.css')) ? 'app-[hash].css' : 'assets/[name]-[hash][extname]'),
       },

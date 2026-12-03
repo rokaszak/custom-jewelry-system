@@ -148,18 +148,35 @@ export function defaultFineness(line, category) {
 
 export function fineQty(value, unit, fineness) {
   const text = qty(value, unit)
-  return fineness ? `${text} at ${qty(fineness)}` : text
+  return fineness ? `${text} · ${qty(fineness)}` : text
+}
+
+export function at999(value, unit) {
+  return fineQty(value, unit, PRABA_REF)
 }
 
 export function grams3(value, unit) {
-  const text = (Math.round((Number(value) || 0) * 1000) / 1000).toFixed(3)
-  return unit ? `${text} ${unit}` : text
+  return qty(Math.round((Number(value) || 0) * 1000) / 1000, unit)
+}
+
+export function metalName(metal, praba) {
+  return `${metal} ${qty(Number(praba) || PRABA_REF)}`
+}
+
+export function metalView(line, category) {
+  const l = line || {}
+  if (!l.metal || !hasFineness(l, category)) return null
+  const e = l.entered && Number(l.entered.qty) > 0 && Number(l.entered.praba) > 0 ? l.entered : null
+  if (!e || Number(e.praba) === PRABA_REF) return { name: metalName(l.metal, PRABA_REF), amount: `× ${qty(e ? e.qty : l.qty, l.unit)}`, badge: null }
+  return { name: metalName(l.metal, e.praba), amount: `× ${qty(e.qty, l.unit)}`, badge: at999(e.at ?? l.qty, l.unit) }
 }
 
 export function neededOf(atRef, fineness) {
   const f = Number(fineness) || 0
   if (!(f > 0)) return 0
-  return ceil3((Math.max(0, Number(atRef) || 0) * PRABA_REF) / f)
+  const need = Math.max(0, Number(atRef) || 0)
+  const near = Math.round((need * PRABA_REF / f) * 1000) / 1000
+  return atRefOf(near, f) >= Math.round(need * 1000) / 1000 ? near : ceil3((need * PRABA_REF) / f)
 }
 
 export function atRefOf(amount, fineness) {

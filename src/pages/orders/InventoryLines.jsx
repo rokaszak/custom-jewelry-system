@@ -4,16 +4,17 @@ import { Button, Dropdown, Label, ListBox, Select } from '@heroui/react'
 import { toast } from '../../lib/toast'
 import { Comment, CommentSlash, Lock, Plus, EllipsisVertical, Box, ArrowUturnCcwLeft, TrashBin, Pencil, ShoppingCart, ArrowsRotateRight, CircleExclamation, ArrowUpRightFromSquare, PaperPlane } from '@gravity-ui/icons'
 import { get, post, patch, del } from '../../lib/api'
-import { notifyError, useCatalog } from '../../lib/hooks'
-import { PRABA_REF, ceil3, date, defaultFineness, grams3, qty } from '../../lib/format'
+import { notifyError, useCatalog, useCategorySort } from '../../lib/hooks'
+import { PRABA_REF, at999, ceil3, date, defaultFineness, fineQty, metalName, qty } from '../../lib/format'
 import { navigate } from '../../lib/nav'
 import { useDraft } from '../../lib/draft'
-import { Btn, Dialog, Expand, Field, NoBubble, Notice, NumberInput, useConfirm, Empty, SelectField, SkBox, cx } from '../../components/ui'
-import InventoryBadge, { ClickChip, ItemChip, PieceChips } from '../../components/InventoryBadge'
+import { Btn, DecimalInput, Dialog, Expand, Field, NoBubble, Notice, parseDecimal, useConfirm, Empty, SelectField, SkBox, cx } from '../../components/ui'
+import { takeAddRequest } from '../../lib/invAdd'
+import InventoryBadge, { ClickChip, ItemChip, PieceChips, chipText, needLine } from '../../components/InventoryBadge'
 import ItemPicker from '../../components/ItemPicker'
 import { useAskRemoveReturned, useStatuses } from '../../components/StockModal'
 import { CommentDialog, CommentText, saveDemandNote } from '../../components/LineComment'
-import { ContextNote } from '../../components/ItemDialog'
+import ItemDialog, { ContextNote } from '../../components/ItemDialog'
 import StockOrderDialog, { DraftNote } from './StockOrderDialog'
 
 function fallbackModal(page, param) {
@@ -34,7 +35,7 @@ function addHint(item, amount, auto) {
   const need = Number(amount) || 0
   const whole = !!item.metal && item.metal_free !== undefined && item.metal_free !== null
   const free = Number(whole ? item.metal_free : item.free) || 0
-  const shelf = whole ? `${grams3(free, item.unit)} at ${PRABA_REF}` : qty(free, item.unit)
+  const shelf = whole ? at999(free, item.unit) : qty(free, item.unit)
   if (!auto) return 'Stock for this category is assigned by hand. The line shows as Waiting availability until you assign it.'
   if (free <= 0) return 'Nothing available on the shelf. The line shows as Waiting availability until you receive stock or add it to a stock order.'
   if (need > free) return `Only ${shelf} available on the shelf. That is reserved for this order now and the line shows as Partially available.`
@@ -125,38 +126,102 @@ function PiecesField({ itemId, lineId, count, onCount, value, onChange, onInit, 
   )
 }
 
+function itemPraba(it) {
+  return it && !it.metalRow && it.metal && it.praba !== null && it.praba !== undefined ? String(it.praba) : ''
+}
+
+function isMetalPick(it) {
+  return !!it?.metalRow || (!!it?.metal && it?.praba !== null && it?.praba !== undefined)
+}
+
+export function orderPraba(context) {
+  for (const m of Array.isArray(context?.meta) ? context.meta : []) {
+    if (!/prab/i.test(String(m?.key ?? ''))) continue
+    const hit = String(m?.value ?? '').match(/(?:^|[^\d])(\d{3})(?!\d)/)
+    const n = hit ? Number(hit[1]) : 0
+    if (n >= 100 && n <= 999) return String(n)
+  }
+  return ''
+}
+
+function MetalPreview({ metal, praba, weight, unit }) {
+  const p = Number(praba) || 0
+  const w = Number(weight) || 0
+  if (!metal || !(p > 0) || !(w > 0)) return null
+  const badge = p === PRABA_REF ? [] : [at999(ceil3((w * p) / PRABA_REF), unit)]
+  return <ItemChip tone="default" status="" name={metalName(metal, p)} amount={`× ${qty(w, unit)}`} extra={badge} />
+}
+
+function focusField(ref) {
+  const el = ref.current
+  if (!el) return
+  el.focus()
+  if (typeof el.select === 'function') el.select()
+}
+
 function AddLineDialog({ orderId, orderItemId, productName, context, isOpen, onClose, onDone }) {
   const { categoryById } = useCatalog()
   const draft = useDraft(`line:new:${orderId}:${orderItemId || 0}`)
   const [initial] = useState(() => draft.read())
+  const fromOrder = orderPraba(context)
   const [item, setItem] = useState(initial?.item || null)
-  const [amount, setAmount] = useState(initial?.amount || '1')
-  const [praba, setPraba] = useState(initial?.praba || '')
+  const [amount, setAmount] = useState(() => (initial ? String(initial.amount ?? '') : '1'))
+  const [praba, setPraba] = useState(() => (initial ? String(initial.praba || itemPraba(initial.item) || (initial.item?.metalRow ? fromOrder : '')) : ''))
+  const [touched, setTouched] = useState(() => ({ amount: !!initial, praba: !!initial }))
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [focusTick, setFocusTick] = useState(0)
+  const prabaRef = useRef(null)
+  const amountRef = useRef(null)
   useEffect(() => {
     if (dirty) draft.save({ item, amount, praba })
   }, [item, amount, praba, dirty, draft])
-  const metalRow = !!item?.metalRow || (!!item?.metal && item?.praba !== null && item?.praba !== undefined)
-  const prabaLocked = metalRow && !item.metalRow
-  const prabaVal = prabaLocked ? String(item.praba) : praba
+  const metalRow = isMetalPick(item)
+  const pickItem = (v) => {
+    setDirty(true)
+    setItem(v)
+    if (!v) return
+    const own = itemPraba(v)
+    if (own) setPraba(own)
+    else if (v.metalRow && !touched.praba) setPraba(fromOrder)
+    if (!touched.amount) setAmount(isMetalPick(v) ? '' : '1')
+    setFocusTick((n) => n + 1)
+  }
   const pieceItem = !!item && !metalRow && !!item.per_piece
   const [pieceIds, setPieceIds] = useState(null)
   const [pieceItemId, setPieceItemId] = useState(null)
   const piecesNow = pieceItemId === item?.id ? pieceIds : null
-  const prabaOk = Number(prabaVal) > 0 && Number(prabaVal) <= 1000
-  const valid = !!item && Number(amount) > 0 && (!pieceItem || Number.isInteger(Number(amount))) && (!metalRow || prabaOk)
-  const atRef = metalRow && prabaOk ? ceil3((Number(amount) || 0) * Number(prabaVal) / PRABA_REF) : 0
+  const amt = parseDecimal(amount)
+  const pr = parseDecimal(praba)
+  const prabaOk = pr !== null && pr > 0 && pr <= 1000
+  const valid = !!item && amt !== null && amt > 0 && (!pieceItem || Number.isInteger(amt)) && (!metalRow || prabaOk)
+  const atRef = metalRow && prabaOk ? ceil3((amt || 0) * pr / PRABA_REF) : 0
   const itemFineness = item ? defaultFineness(null, categoryById[item.category_id]) : null
+  useEffect(() => {
+    if (!focusTick) return undefined
+    const t = setTimeout(() => focusField(metalRow && !prabaOk ? prabaRef : amountRef), 30)
+    return () => clearTimeout(t)
+  }, [focusTick])
+  const editAmount = (v) => {
+    setDirty(true)
+    setTouched((t) => (t.amount ? t : { ...t, amount: true }))
+    setAmount(v)
+  }
+  const editPraba = (v) => {
+    setDirty(true)
+    setTouched((t) => (t.praba ? t : { ...t, praba: true }))
+    setPraba(v)
+  }
   const cancel = () => {
     draft.clear()
     onClose()
   }
   const submit = async () => {
-    if (!valid) return
+    if (!valid || saving) return
     setSaving(true)
     try {
-      await post(`orders/${orderId}/demands`, metalRow ? { category_id: item.category_id, metal: item.metal, praba: prabaVal, qty: amount, order_item_id: orderItemId || 0 } : pieceItem ? { item_id: item.id, qty: amount, order_item_id: orderItemId || 0, piece_ids: piecesNow || [] } : { item_id: item.id, qty: amount, order_item_id: orderItemId || 0 })
+      const q = String(amt)
+      await post(`orders/${orderId}/demands`, metalRow ? { category_id: item.category_id, metal: item.metal, praba: String(pr), qty: q, order_item_id: orderItemId || 0 } : pieceItem ? { item_id: item.id, qty: q, order_item_id: orderItemId || 0, piece_ids: piecesNow || [] } : { item_id: item.id, qty: q, order_item_id: orderItemId || 0 })
       draft.clear()
       onDone()
       onClose()
@@ -165,6 +230,16 @@ function AddLineDialog({ orderId, orderItemId, productName, context, isOpen, onC
     } finally {
       setSaving(false)
     }
+  }
+  const enterNext = (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    focusField(amountRef)
+  }
+  const enterSubmit = (e) => {
+    if (e.key !== 'Enter') return
+    e.preventDefault()
+    submit()
   }
   return (
     <Dialog
@@ -184,35 +259,35 @@ function AddLineDialog({ orderId, orderItemId, productName, context, isOpen, onC
         <ContextNote context={context} />
         <DraftNote show={!!initial && !dirty} />
         <Field label="Item" required>
-          <ItemPicker value={item} onChange={(v) => { setDirty(true); setItem(v) }} autoFocus context={context} metalRows flip={false} />
+          <ItemPicker value={item} onChange={pickItem} autoFocus context={context} metalRows flip={false} />
         </Field>
         {pieceItem ? (
           <>
             <Field label={`Quantity (${item.unit})`} required>
-              <NumberInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} min="1" step="1" className="max-w-45" />
+              <DecimalInput ref={amountRef} value={amount} onChange={editAmount} onKeyDown={enterSubmit} aria-label="Quantity" className="max-w-45" />
             </Field>
             <Field label="Pieces">
-              <PiecesField itemId={item.id} count={amount} onCount={(v) => { setDirty(true); setAmount(v) }} value={piecesNow} onChange={(v) => { setPieceIds(v); setPieceItemId(item.id) }} auto={categoryById[item.category_id]?.auto_assign !== false} />
+              <PiecesField itemId={item.id} count={amt || 0} onCount={editAmount} value={piecesNow} onChange={(v) => { setPieceIds(v); setPieceItemId(item.id) }} auto={categoryById[item.category_id]?.auto_assign !== false} />
             </Field>
           </>
         ) : metalRow ? (
           <div className="flex flex-wrap items-start gap-3">
             <Field label="Praba" required>
-              <NumberInput value={prabaVal} onChange={(v) => { setDirty(true); setPraba(v) }} disabled={prabaLocked} min="1" max="1000" step="any" placeholder="585" className="max-w-30" />
+              <DecimalInput ref={prabaRef} value={praba} onChange={editPraba} onKeyDown={enterNext} aria-label="Praba" className="max-w-30" />
             </Field>
             <Field label={`Weight (${item.unit})`} required>
-              <NumberInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} min="0" step="any" className="max-w-45" />
+              <DecimalInput ref={amountRef} value={amount} onChange={editAmount} onKeyDown={enterSubmit} aria-label="Weight" className="max-w-45" />
             </Field>
           </div>
         ) : (
-          <Field label={`Quantity${item ? ` (${item.unit}${itemFineness ? ` at ${qty(itemFineness)}` : ''})` : ''}`} required>
-            <NumberInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} min="0" step={item?.per_piece ? '1' : 'any'} className="max-w-45" />
+          <Field label={`Quantity${item ? ` (${item.unit}${itemFineness ? ` · ${qty(itemFineness)}` : ''})` : ''}`} required>
+            <DecimalInput ref={amountRef} value={amount} onChange={editAmount} onKeyDown={enterSubmit} aria-label="Quantity" className="max-w-45" />
           </Field>
         )}
         <Expand open={!!item && !pieceItem}>
           <div className="bg-surface-secondary px-3 py-2 text-[12.5px] text-muted">
-            {metalRow && prabaOk && Number(amount) > 0 ? `${grams3(amount, item.unit)} at ${qty(Number(prabaVal))} needs ${grams3(atRef, item.unit)} at ${PRABA_REF}. ` : ''}
-            {item && !pieceItem ? (metalRow && !prabaOk ? 'Enter the final praba and weight.' : addHint(item, metalRow ? atRef : amount, categoryById[item.category_id]?.auto_assign !== false)) : ' '}
+            {metalRow && prabaOk && amt > 0 && <div className="mb-1"><MetalPreview metal={item.metal} praba={pr} weight={amt} unit={item.unit} /></div>}
+            {item && !pieceItem ? (metalRow && !prabaOk ? 'Enter the final praba and weight.' : addHint(item, metalRow ? atRef : amt || 0, categoryById[item.category_id]?.auto_assign !== false)) : ' '}
           </div>
         </Expand>
       </div>
@@ -225,35 +300,43 @@ function EditLineDialog({ line, context, isOpen, onClose, onDone }) {
   const fineness = defaultFineness(line, categoryById[line.category_id])
   const draft = useDraft(`line:${line.id}`)
   const [initial] = useState(() => draft.read())
-  const [amount, setAmount] = useState(initial?.amount ?? String(line.qty))
+  const entered = line.metal && fineness && line.entered && Number(line.entered.qty) > 0 && Number(line.entered.praba) > 0 ? line.entered : null
+  const [amount, setAmount] = useState(initial?.amount ?? String(entered ? entered.qty : line.qty))
+  const [praba, setPraba] = useState(initial?.praba ?? String(entered ? entered.praba : PRABA_REF))
   const [item, setItem] = useState(initial?.item || { id: line.item_id, name: line.item_name })
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   useEffect(() => {
-    if (dirty) draft.save({ item, amount })
-  }, [item, amount, dirty, draft])
+    if (dirty) draft.save({ item, amount, praba })
+  }, [item, amount, praba, dirty, draft])
   const changedItem = item && item.id !== line.item_id
+  const metalMode = !!line.metal && !!fineness && !changedItem
   const pieceMode = changedItem ? !!item?.per_piece && !item?.metalRow : !!line.per_piece
   const [pieceIds, setPieceIds] = useState(null)
   const [pieceFor, setPieceFor] = useState(null)
   const piecesNow = pieceFor === item?.id ? pieceIds : null
-  const valid = !!item && Number(amount) > 0 && (!pieceMode || Number.isInteger(Number(amount)))
+  const amt = parseDecimal(amount)
+  const pr = parseDecimal(praba)
+  const prabaOk = pr !== null && pr > 0 && pr <= 1000
+  const valid = !!item && amt !== null && amt > 0 && (!pieceMode || Number.isInteger(amt)) && (!metalMode || prabaOk)
   const cancel = () => {
     draft.clear()
     onClose()
   }
   const submit = async () => {
-    if (!valid) return
+    if (!valid || saving) return
     setSaving(true)
     try {
       let target = line.id
       if (changedItem) {
-        const res = await patch(`demands/${line.id}`, { qty: amount, item_id: item.id })
+        const res = await patch(`demands/${line.id}`, { qty: String(amt), item_id: item.id })
         target = res?.demand_id || line.id
+      } else if (metalMode) {
+        await patch(`demands/${line.id}`, { weight: String(amt), praba: String(pr) })
       } else if (!pieceMode) {
-        await patch(`demands/${line.id}`, { qty: amount })
+        await patch(`demands/${line.id}`, { qty: String(amt) })
       }
-      if (pieceMode) await post(`demands/${target}/pieces`, { qty: amount, piece_ids: piecesNow || [] })
+      if (pieceMode) await post(`demands/${target}/pieces`, { qty: String(amt), piece_ids: piecesNow || [] })
       draft.clear()
       onDone()
       onClose()
@@ -269,7 +352,7 @@ function EditLineDialog({ line, context, isOpen, onClose, onDone }) {
       onClose={onClose}
       isDismissable={false}
       title="Edit inventory line"
-      description={pieceMode ? 'Tick which pieces this order gets. Unticked pieces go back on the shelf.' : 'Fewer pieces: the extra goes back on the shelf. More pieces: they are taken from stock if available, the line shows as Partially available until the rest arrives.'}
+      description={pieceMode ? 'Tick which pieces this order gets. Unticked pieces go back on the shelf.' : metalMode ? 'Less metal: the extra goes back on the shelf. More metal: it is taken from stock if available, the line shows as Partially available until the rest arrives.' : 'Fewer pieces: the extra goes back on the shelf. More pieces: they are taken from stock if available, the line shows as Partially available until the rest arrives.'}
       footer={
         <>
           <Button variant="tertiary" onPress={cancel}>Cancel</Button>
@@ -283,12 +366,26 @@ function EditLineDialog({ line, context, isOpen, onClose, onDone }) {
         <Field label="Item" required hint={changedItem ? 'Stock of the old item goes back on the shelf and the new item is taken instead.' : undefined}>
           <ItemPicker value={item} onChange={(v) => { setDirty(true); setItem(v) }} context={context} flip={false} />
         </Field>
-        <Field label={`Quantity (${line.unit}${fineness ? ` at ${qty(fineness)}` : ''})`} required>
-          <NumberInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} min="0" step={pieceMode ? '1' : 'any'} className="max-w-45" />
-        </Field>
+        {metalMode ? (
+          <>
+            <div className="flex flex-wrap items-start gap-3">
+              <Field label="Praba" required>
+                <DecimalInput value={praba} onChange={(v) => { setDirty(true); setPraba(v) }} aria-label="Praba" className="max-w-30" />
+              </Field>
+              <Field label={`Weight (${line.unit})`} required>
+                <DecimalInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submit() } }} aria-label="Weight" className="max-w-45" />
+              </Field>
+            </div>
+            {prabaOk && amt > 0 && <MetalPreview metal={line.metal} praba={pr} weight={amt} unit={line.unit} />}
+          </>
+        ) : (
+          <Field label={`Quantity (${line.unit}${fineness ? ` · ${qty(fineness)}` : ''})`} required>
+            <DecimalInput value={amount} onChange={(v) => { setDirty(true); setAmount(v) }} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submit() } }} aria-label="Quantity" className="max-w-45" />
+          </Field>
+        )}
         {pieceMode && item && (
           <Field label="Pieces">
-            <PiecesField key={item.id} itemId={item.id} lineId={changedItem ? null : line.id} count={amount} onCount={(v) => { setDirty(true); setAmount(v) }} value={piecesNow} onChange={(v) => { setDirty(true); setPieceIds(v); setPieceFor(item.id) }} onInit={(v) => { setPieceIds(v); setPieceFor(item.id) }} auto={categoryById[item.category_id ?? line.category_id]?.auto_assign !== false} />
+            <PiecesField key={item.id} itemId={item.id} lineId={changedItem ? null : line.id} count={amt || 0} onCount={(v) => { setDirty(true); setAmount(v) }} value={piecesNow} onChange={(v) => { setDirty(true); setPieceIds(v); setPieceFor(item.id) }} onInit={(v) => { setPieceIds(v); setPieceFor(item.id) }} auto={categoryById[item.category_id ?? line.category_id]?.auto_assign !== false} />
           </Field>
         )}
       </div>
@@ -343,11 +440,32 @@ function AssignDialog({ line, isOpen, onClose, onDone, replace }) {
   )
 }
 
+function restoreBody(line) {
+  const orderItemId = line.order_item_id || 0
+  if (line.metal && Number(line.category_id) > 0) {
+    const w = line.entered && Number(line.entered.qty) > 0 && Number(line.entered.praba) > 0 ? line.entered : null
+    return { category_id: line.category_id, metal: line.metal, praba: String(w ? w.praba : PRABA_REF), qty: String(w ? w.qty : line.qty), order_item_id: orderItemId }
+  }
+  if (Number(line.item_id) > 0 && Number(line.qty) > 0) return { item_id: line.item_id, qty: String(line.qty), order_item_id: orderItemId, note: line.note || '' }
+  return null
+}
+
+async function restoreLine(line, body, onChanged) {
+  try {
+    const res = await post(`orders/${line.order_id}/demands`, body)
+    if (body.metal && line.note && res?.demand_id) await saveDemandNote(res.demand_id, line.note)
+    toast.success('Line restored')
+  } catch (e) {
+    notifyError(e)
+  } finally {
+    if (onChanged) onChanged()
+  }
+}
+
 const FINE_STATES = new Set(['reserved', 'used', 'out'])
 
-function atRefText(physical, covers, praba, unit) {
-  const p = Number(praba) || PRABA_REF
-  return p === PRABA_REF ? grams3(physical, unit) : `${grams3(physical, unit)} = ${grams3(covers, unit)} at ${PRABA_REF}`
+function atRefBadge(covers, praba, unit) {
+  return (Number(praba) || PRABA_REF) === PRABA_REF ? [] : [at999(covers, unit)]
 }
 
 export function breakdownRows(line, fineness) {
@@ -356,17 +474,17 @@ export function breakdownRows(line, fineness) {
   const rows = []
   if (fineness) {
     for (const a of (line.allocations || []).filter((x) => FINE_STATES.has(x.state))) {
-      rows.push({ key: `a${a.id}`, tone: a.state === 'out' ? 'accent' : 'success', solid: a.state === 'used' || a.state === 'out', plain: (Number(a.fineness) || PRABA_REF) === PRABA_REF, status: a.item_name || line.item_name, amount: `${atRefText(a.qty, a.covers, a.fineness, line.unit)}${a.state === 'out' ? ' · Sent' : ''}`, open: { type: 'item', id: a.item_id || line.item_id }, alloc: a })
+      rows.push({ key: `a${a.id}`, tone: a.state === 'out' ? 'accent' : 'success', solid: a.state === 'used' || a.state === 'out', plain: (Number(a.fineness) || PRABA_REF) === PRABA_REF, status: a.item_name || line.item_name, amount: `× ${qty(a.qty, line.unit)}`, extra: [...atRefBadge(a.covers, a.fineness, line.unit), ...(a.state === 'out' ? ['Sent'] : [])], open: { type: 'item', id: a.item_id || line.item_id }, alloc: a })
     }
   } else {
     const got = Math.max(0, Number(line.allocated) || 0)
     if (open && got > 0) rows.push({ key: 'got', tone: 'success', status: 'Reserved', amount: qty(got, line.unit), open: { type: 'item', id: line.item_id }, allocs: (line.allocations || []).filter((a) => a.can_unassign && a.state !== 'out') })
   }
   for (const p of parts) {
-    rows.push({ key: `p${p.line_id}`, plain: (Number(p.fineness) || PRABA_REF) === PRABA_REF, tone: p.placed ? 'accent' : 'danger', status: `${p.placed ? 'Ordered' : 'Not ordered'} #${p.number}`, name: fineness ? p.item_name : '', amount: fineness ? atRefText(p.qty, p.at_ref, p.fineness, line.unit) : qty(p.qty, line.unit), open: { type: 'stock_order', id: p.stock_order_id }, part: p })
+    rows.push({ key: `p${p.line_id}`, plain: (Number(p.fineness) || PRABA_REF) === PRABA_REF, tone: p.placed ? 'accent' : 'danger', status: `${p.placed ? 'Ordered' : 'Not ordered'} #${p.number}`, name: fineness ? p.item_name : '', amount: fineness ? `× ${qty(p.qty, line.unit)}` : qty(p.qty, line.unit), extra: fineness ? atRefBadge(p.at_ref, p.fineness, line.unit) : [], open: { type: 'stock_order', id: p.stock_order_id }, part: p })
   }
   const missing = open ? Math.max(0, Number(Array.isArray(line.parts) ? line.unordered : line.missing) || 0) : 0
-  if (missing > 0) rows.push({ key: 'missing', tone: 'danger', status: 'Missing', amount: fineness ? `${grams3(missing, line.unit)} at ${PRABA_REF}` : qty(missing, line.unit), open: { type: 'order' } })
+  if (missing > 0) rows.push({ key: 'missing', tone: 'danger', status: 'Missing', amount: fineness ? at999(missing, line.unit) : qty(missing, line.unit), open: { type: 'order' } })
   return rows
 }
 
@@ -385,8 +503,8 @@ export function Breakdown({ rows, categoryId, onOpenItem, onOpenStockOrder, onOr
         const hint = r.open.type === 'item' ? 'Open item' : r.open.type === 'stock_order' ? 'Open stock order' : 'Add to a stock order'
         return (
           <li key={r.key} className="min-w-0 max-w-full">
-            <ClickChip onClick={click} title={`${[r.status, r.name, r.amount].filter(Boolean).join(' · ')}. ${hint}`}>
-              <ItemChip tone={r.tone} solid={r.solid} status={r.status} name={r.name} amount={r.amount} categoryId={categoryId} />
+            <ClickChip onClick={click} title={`${chipText(r.status, r.name, r.amount, r.extra || [])}. ${hint}`}>
+              <ItemChip tone={r.tone} solid={r.solid} status={r.status} name={r.name} amount={r.amount} extra={r.extra} categoryId={categoryId} />
             </ClickChip>
           </li>
         )
@@ -413,11 +531,13 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
   const runAll = async (fns) => {
     setBusy(true)
     let ask = false
+    let done = false
     try {
       for (const fn of fns) {
         const res = await fn()
         if (res && res.ask_remove) ask = true
       }
+      done = true
     } catch (e) {
       notifyError(e)
     } finally {
@@ -425,6 +545,7 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
       onChanged()
     }
     if (ask && (await askRemove(line.id, line.item_name))) onChanged()
+    return done
   }
   const onAction = async (key) => {
     if (key === 'edit') setDialog('edit')
@@ -452,8 +573,15 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
     } else if (key === 'remove') {
       const assigned = Number(line.allocated) > 0
       const linked = !!line.stock_order || (Array.isArray(line.parts) && line.parts.length > 0)
-      const ok = !assigned && !linked ? true : await confirm({ title: 'Remove this line?', message: assigned ? `The ${qty(line.allocated, line.unit)} assigned to it goes back on the shelf. The change is logged.` : 'The stock order keeps its line. When that stock arrives, it goes to the next order waiting for it or into stock.', confirmLabel: 'Remove line', tone: 'danger' })
-      if (ok) await runAll([() => del(`demands/${line.id}`)])
+      const ok = !assigned && !linked ? true : await confirm({ title: 'Remove this line?', message: assigned ? `The ${fineQty(line.allocated, line.unit, fineness)} assigned to it goes back on the shelf. The change is logged.` : 'The stock order keeps its line. When that stock arrives, it goes to the next order waiting for it or into stock.', confirmLabel: 'Remove line', tone: 'danger' })
+      if (!ok) return
+      const body = !assigned && !linked && line.source === 'manual' ? restoreBody(line) : null
+      const removed = await runAll([() => del(`demands/${line.id}`)])
+      if (removed && body) toast.info('Line removed', { duration: 10000, action: { label: 'Undo', onPress: () => restoreLine(line, body, onChanged) } })
+    } else if (key === 'reopen-need') {
+      const assigned = Number(line.allocated) > 0
+      const ok = !assigned ? true : await confirm({ title: 'Pick a different item?', message: `The ${fineQty(line.allocated, line.unit, fineness)} assigned to this line goes back on the shelf. The line waits until you pick or buy an item for it.`, confirmLabel: 'Change item' })
+      if (ok) await runAll([() => post(`demands/${line.id}/reopen-need`)])
     } else if (key === 'unlink') {
       await runAll([() => post(`demands/${line.id}/unlink-stock-order`)])
     } else if (key === 'comment') {
@@ -482,13 +610,7 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
           <PieceChips pieces={pieces} />
           <CommentText text={line.note} />
         </div>
-        {showRows && <Breakdown rows={rows} categoryId={line.category_id} onOpenItem={onOpenItem} onOpenStockOrder={onOpenStockOrder} onOrder={open ? () => setDialog('order') : null} />}
-        {((line.missing > 0 && open && line.item_free > 0) || line.source === 'size_kit') && (
-          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[12px] text-muted">
-            {line.missing > 0 && open && line.item_free > 0 && <span className="text-success-strong">{qty(line.item_free, line.unit)} available on the shelf</span>}
-            {line.source === 'size_kit' && <span>requested at checkout</span>}
-          </div>
-        )}
+        {showRows && <Breakdown rows={rows} categoryId={line.category_id} onOpenItem={onOpenItem} onOpenStockOrder={onOpenStockOrder} onOrder={open && !line.frozen ? () => setDialog('order') : null} />}
       </div>
       <NoBubble>
       <Dropdown>
@@ -514,6 +636,12 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
                 <Label>Edit quantity or item</Label>
               </Dropdown.Item>
             )}
+            {open && !!line.need_id && outAllocs.length === 0 && (
+              <Dropdown.Item id="reopen-need" textValue="Pick a different item">
+                <ArrowsRotateRight className="size-4" />
+                <Label>Pick a different item</Label>
+              </Dropdown.Item>
+            )}
             <Dropdown.Item id="comment" textValue={line.note ? 'Edit comment' : 'Add comment'}>
               <Comment className="size-4" />
               <Label>{line.note ? 'Edit comment' : 'Add comment'}</Label>
@@ -524,7 +652,7 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
                 <Label>Remove comment</Label>
               </Dropdown.Item>
             )}
-            {open && byHand && line.missing > 0 && (
+            {open && byHand && line.missing > 0 && !line.frozen && (
               <Dropdown.Item id="assign" textValue="Assign">
                 <Box className="size-4" />
                 <Label>Assign from stock</Label>
@@ -536,7 +664,7 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
                 <Label>Swap piece</Label>
               </Dropdown.Item>
             )}
-            {open && line.missing > 0 && (!line.stock_order || Number(line.unordered) > 0) && (
+            {open && line.missing > 0 && !line.frozen && (!line.stock_order || Number(line.unordered) > 0) && (
               <Dropdown.Item id="order" textValue="Order">
                 <ShoppingCart className="size-4" />
                 <Label>Add to a stock order</Label>
@@ -622,6 +750,135 @@ function LineRow({ line, demands, orderNumber, context, onChanged, onOpenItem, o
   )
 }
 
+function needHint(need) {
+  const n = Number(need.in_stock) || 0
+  const stock = n > 0 ? `${n} matching ${n === 1 ? 'item' : 'items'} in stock · ${qty(need.in_stock_qty, need.unit)}` : ''
+  const manual = need.auto_match === false ? 'Manual picking enabled, automatch from stock disabled' : ''
+  return [manual, stock].filter(Boolean).join(' · ')
+}
+
+function PickNeedDialog({ need, context, isOpen, onClose, onDone }) {
+  const [item, setItem] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const submit = async () => {
+    if (!item || saving) return
+    setSaving(true)
+    try {
+      await post(`needs/${need.id}/bind`, { item_id: item.id })
+      onDone()
+      onClose()
+    } catch (e) {
+      notifyError(e)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <Dialog
+      isOpen={isOpen}
+      onClose={onClose}
+      isDismissable={false}
+      title="Pick an item"
+      description={`${need.label} × ${qty(need.qty, need.unit)}`}
+      footer={
+        <>
+          <Button variant="tertiary" onPress={onClose}>Cancel</Button>
+          <Btn variant="primary" isPending={saving} isDisabled={!item} onPress={submit}>Use this item</Btn>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        <ContextNote context={context} />
+        <Field label="Item" required hint="Any item can be used, also one that differs from the description.">
+          <ItemPicker value={item} onChange={setItem} autoFocus context={context} flip={false} />
+        </Field>
+      </div>
+    </Dialog>
+  )
+}
+
+function NeedRow({ need, context, onChanged, locked }) {
+  const [dialog, setDialog] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const amount = `× ${qty(need.qty, need.unit)}`
+  const bindTo = async (item) => {
+    if (!item || !item.id) return
+    try {
+      await post(`needs/${need.id}/bind`, { item_id: item.id })
+    } catch (e) {
+      notifyError(e)
+    } finally {
+      onChanged()
+    }
+  }
+  const restore = async () => {
+    try {
+      await post(`needs/${need.id}/restore`)
+      toast.success('Line restored')
+    } catch (e) {
+      notifyError(e)
+    } finally {
+      onChanged()
+    }
+  }
+  const onAction = async (key) => {
+    if (key === 'pick') setDialog('pick')
+    else if (key === 'buy') setDialog('buy')
+    else if (key === 'remove') {
+      setBusy(true)
+      try {
+        await del(`needs/${need.id}`)
+        toast.info('Line removed', { duration: 10000, action: { label: 'Undo', onPress: restore } })
+      } catch (e) {
+        notifyError(e)
+      } finally {
+        setBusy(false)
+        onChanged()
+      }
+    }
+  }
+  return (
+    <li className="flex flex-wrap items-start gap-x-3 gap-y-1.5 py-2.5" data-need-id={need.id}>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <ClickChip onClick={locked ? null : () => setDialog('pick')} title={`Needs an item · ${need.label} ${amount}.${locked ? '' : ' Pick an item'}`}>
+            <InventoryBadge line={needLine(need)} />
+          </ClickChip>
+          <CommentText text={need.note} />
+        </div>
+        {needHint(need) && <div className="mt-1 text-[12px] text-muted">{needHint(need)}</div>}
+      </div>
+      {!locked && (
+        <NoBubble>
+          <Dropdown>
+            <Button isIconOnly size="sm" variant="tertiary" aria-label="Line actions" isPending={busy}>
+              <EllipsisVertical className="size-4" />
+            </Button>
+            <Dropdown.Popover className="min-w-60">
+              <Dropdown.Menu aria-label="Line actions" onAction={(k) => onAction(String(k))}>
+                <Dropdown.Item id="pick" textValue="Pick an item">
+                  <Box className="size-4" />
+                  <Label>Pick an item</Label>
+                </Dropdown.Item>
+                <Dropdown.Item id="buy" textValue="Buy for this order">
+                  <ShoppingCart className="size-4" />
+                  <Label>Buy for this order</Label>
+                </Dropdown.Item>
+                <Dropdown.Item id="remove" textValue="Remove" variant="danger">
+                  <TrashBin className="size-4" />
+                  <Label>Remove line</Label>
+                </Dropdown.Item>
+              </Dropdown.Menu>
+            </Dropdown.Popover>
+          </Dropdown>
+        </NoBubble>
+      )}
+      {dialog === 'pick' && <PickNeedDialog need={need} context={context} isOpen onClose={() => setDialog(null)} onDone={onChanged} />}
+      {dialog === 'buy' && <ItemDialog isOpen onClose={() => setDialog(null)} categoryId={need.category_id} initialValues={need.prefill} draftKey={`item:new:need:${need.id}`} context={context} onSaved={bindTo} />}
+    </li>
+  )
+}
+
 const HISTORY_OUTCOME = {
   returned: { label: 'Returned', tone: 'success' },
   lost: { label: 'Lost', tone: 'danger' },
@@ -667,46 +924,83 @@ function onShelf(d) {
   return d.auto_assign === false && Number(d.item_free) >= Number(d.missing)
 }
 
-function attentionText(d) {
-  const so = d.stock_order && d.stock_order.id ? d.stock_order : null
-  if (!so && onShelf(d)) return 'Available on the shelf, assign it by hand'
-  if (so && Number(d.unordered) > 0) return 'Partly on a stock order, the rest is not on any stock order'
-  if (!so) return Number(d.allocated) > 0 ? 'Partly in stock, the rest is not on any stock order' : 'Missing, not on any stock order'
+function soText(so) {
   const state = so.line_state || (so.ordered === false ? 'not_ordered' : 'ordered')
   if (state === 'not_ordered') return 'On a stock order that is not ordered yet'
   if (state === 'partly_received') return 'Ordered, only partly received'
   return 'Ordered but not received yet'
 }
 
-export default function InventoryLines({ orderId, orderNumber, lineItems = [], demands = [], warnings = [], history = [], onChanged, compact, comment, locked }) {
+function attentionText(d) {
+  const so = d.stock_order && d.stock_order.id ? d.stock_order : null
+  if (d.frozen) {
+    const free = Number(d.item_free) || 0
+    const stock = free > 0 ? `${fineQty(free, d.unit, d.fineness ? PRABA_REF : null)} in stock for this item` : 'Nothing in stock for this item'
+    return [`Order status is ${d.frozen_status || 'not ready'}, so inventory is frozen. ${stock}`, so ? soText(so) : ''].filter(Boolean).join(' · ')
+  }
+  if (!so && onShelf(d)) return 'Available on the shelf, assign it by hand'
+  if (so && Number(d.unordered) > 0) return 'Partly on a stock order, the rest is not on any stock order'
+  if (!so) return Number(d.allocated) > 0 ? 'Partly in stock, the rest is not on any stock order' : 'Missing, not on any stock order'
+  return soText(so)
+}
+
+export default function InventoryLines({ orderId, orderNumber, lineItems = [], demands = [], needs = [], warnings = [], history = [], onChanged, compact, comment, locked }) {
   const [adding, setAdding] = useState(null)
   const [itemId, setItemId] = useState(null)
   const [soId, setSoId] = useState(null)
   const [orderLines, setOrderLines] = useState(null)
   const changed = () => onChanged && onChanged()
-  const unordered = demands.filter((d) => d.state === 'open' && d.missing > 0 && (!d.stock_order || Number(d.unordered) > 0) && !onShelf(d))
+  const byCategory = useCategorySort()
+  const unordered = demands.filter((d) => d.state === 'open' && d.missing > 0 && !d.frozen && (!d.stock_order || Number(d.unordered) > 0) && !onShelf(d))
   const attention = demands.filter((d) => d.state === 'open' && d.missing > 0)
-  const lastAttention = useRef([])
-  if (attention.length > 0) lastAttention.current = attention
-  const shownAttention = attention.length ? attention : lastAttention.current
-  const groups = lineItems.map((li) => ({ key: `i${li.id}`, orderItemId: li.id, title: li.name, qty: li.qty, image: li.image, lines: demands.filter((d) => d.order_item_id === li.id) }))
+  const openNeeds = Array.isArray(needs) ? needs : []
+  const lastAttention = useRef({ lines: [], needs: [] })
+  if (attention.length > 0 || openNeeds.length > 0) lastAttention.current = { lines: attention, needs: openNeeds }
+  const shownAttention = attention.length || openNeeds.length ? attention : lastAttention.current.lines
+  const shownNeeds = attention.length || openNeeds.length ? openNeeds : lastAttention.current.needs
   const known = new Set(lineItems.map((li) => li.id))
+  const groups = lineItems.map((li) => ({ key: `i${li.id}`, orderItemId: li.id, title: li.name, qty: li.qty, image: li.image, lines: demands.filter((d) => d.order_item_id === li.id), needs: openNeeds.filter((n) => n.order_item_id === li.id) }))
   const orphan = demands.filter((d) => d.order_item_id && !known.has(d.order_item_id))
   const orderLevel = demands.filter((d) => !d.order_item_id)
-  groups.push({ key: 'order', orderItemId: null, title: 'Whole order', subtitle: 'Packaging, envelopes, sizing kits', lines: [...orderLevel, ...orphan] })
+  groups.push({ key: 'order', orderItemId: null, title: 'Whole order', subtitle: 'Packaging, envelopes, sizing kits', lines: [...orderLevel, ...orphan], needs: openNeeds.filter((n) => !n.order_item_id || !known.has(n.order_item_id)) })
   const contextFor = (orderItemId) => ({ meta: (orderItemId && lineItems.find((li) => li.id === orderItemId)?.meta) || [], comment: comment || '' })
+  const rootRef = useRef(null)
+  const groupsRef = useRef(groups)
+  groupsRef.current = groups
+  useEffect(() => {
+    const take = () => {
+      if (!takeAddRequest(orderId) || locked) return
+      const list = groupsRef.current
+      const products = list.filter((g) => g.orderItemId)
+      if (products.length <= 1) setAdding(products[0] || list[list.length - 1])
+      else if (rootRef.current) rootRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+    take()
+    const on = (e) => {
+      if (Number(e.detail) === Number(orderId)) take()
+    }
+    window.addEventListener('cjs-inv-add', on)
+    return () => window.removeEventListener('cjs-inv-add', on)
+  }, [orderId, locked])
   return (
-    <div className="flex flex-col">
-      <Expand open={attention.length > 0}>
+    <div ref={rootRef} className="flex flex-col">
+      <Expand open={attention.length > 0 || openNeeds.length > 0}>
         <div className="pb-3">
           <Notice tone="danger" title="Order inventory is not finalized" action={unordered.length > 0 ? <Btn size="sm" variant="secondary" icon={ShoppingCart} onPress={() => setOrderLines(unordered)}>Add to stock order</Btn> : null}>
             <ul className="mt-1 flex flex-col items-start gap-1">
-              {shownAttention.map((d) => (
-                <li key={d.id} className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <InventoryBadge line={d} onOpenItem={setItemId} onOpenStockOrder={setSoId} onOrderMissing={(l) => setOrderLines([l])} />
-                  <span className="text-[12.5px] text-muted">{attentionText(d)}</span>
-                </li>
-              ))}
+              {byCategory([...shownAttention.map((d) => ({ kind: 'line', row: d, category_id: d.category_id })), ...shownNeeds.map((n) => ({ kind: 'need', row: n, category_id: n.category_id }))]).map(({ kind, row }) =>
+                kind === 'line' ? (
+                  <li key={row.id} className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <InventoryBadge line={row} onOpenItem={setItemId} onOpenStockOrder={setSoId} onOrderMissing={(l) => setOrderLines([l])} />
+                    <span className="text-[12.5px] text-muted">{attentionText(row)}</span>
+                  </li>
+                ) : (
+                  <li key={`n${row.id}`} className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <InventoryBadge line={needLine(row)} />
+                    {needHint(row) && <span className="text-[12.5px] text-muted">{needHint(row)}</span>}
+                  </li>
+                )
+              )}
             </ul>
           </Notice>
         </div>
@@ -732,9 +1026,15 @@ export default function InventoryLines({ orderId, orderNumber, lineItems = [], d
               </Button>
             )}
           </div>
-          {g.lines.length > 0 ? (
+          {g.lines.length > 0 || g.needs.length > 0 ? (
             <ul className="mt-1 divide-y divide-separator">
-              {g.lines.map((line) => <LineRow key={line.id} line={line} demands={demands} orderNumber={orderNumber} context={contextFor(line.order_item_id)} onChanged={changed} onOpenItem={setItemId} onOpenStockOrder={setSoId} />)}
+              {byCategory([...g.lines.map((l) => ({ kind: 'line', row: l, category_id: l.category_id })), ...g.needs.map((n) => ({ kind: 'need', row: n, category_id: n.category_id }))]).map(({ kind, row }) =>
+                kind === 'line' ? (
+                  <LineRow key={row.id} line={row} demands={demands} orderNumber={orderNumber} context={contextFor(row.order_item_id)} onChanged={changed} onOpenItem={setItemId} onOpenStockOrder={setSoId} />
+                ) : (
+                  <NeedRow key={`n${row.id}`} need={row} context={contextFor(row.order_item_id)} onChanged={changed} locked={!!locked} />
+                )
+              )}
             </ul>
           ) : (
             <div className="mt-1 text-[12.5px] text-muted">No inventory lines.</div>

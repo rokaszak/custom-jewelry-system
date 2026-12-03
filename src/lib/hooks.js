@@ -89,6 +89,16 @@ export function useCatalog() {
   return { ...q, catalog: data, unitById, categoryById }
 }
 
+export function useCategorySort() {
+  const { catalog } = useCatalog()
+  const rank = new Map((catalog.categories || []).map((c, i) => [Number(c.id), i]))
+  return (list) =>
+    (list || [])
+      .map((x, i) => [x, i])
+      .sort((a, b) => (rank.get(Number(a[0].category_id)) ?? 1e6) - (rank.get(Number(b[0].category_id)) ?? 1e6) || a[1] - b[1])
+      .map((x) => x[0])
+}
+
 export function errorMessage(e) {
   if (!e) return 'Something went wrong.'
   return e.message || String(e)

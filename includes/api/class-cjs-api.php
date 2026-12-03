@@ -128,13 +128,30 @@ class CJS_API {
             return is_wp_error($id) ? $id : ['demand_id' => $id, 'demands' => CJS_Inv_Demands::for_order((int) $r['id']), 'returnable_history' => CJS_Inv_Demands::returnable_history((int) $r['id'])];
         });
         self::route('/orders/(?P<id>\d+)/demands', 'GET', function ($r) {
-            return ['demands' => CJS_Inv_Demands::for_order((int) $r['id']), 'returnable_history' => CJS_Inv_Demands::returnable_history((int) $r['id']), 'warnings' => CJS_Inv_Demands::warnings_for_order((int) $r['id'])];
+            return ['demands' => CJS_Inv_Demands::for_order((int) $r['id']), 'needs' => CJS_Inv_Needs::for_order((int) $r['id']), 'returnable_history' => CJS_Inv_Demands::returnable_history((int) $r['id']), 'warnings' => CJS_Inv_Demands::warnings_for_order((int) $r['id'])];
+        });
+        self::route('/needs/(?P<id>\d+)/bind', 'POST', function ($r) {
+            $need = CJS_Inv_Needs::row((int) $r['id']);
+            $result = CJS_Inv_Needs::bind_manual((int) $r['id'], absint(self::p($r)['item_id'] ?? 0));
+            return is_wp_error($result) ? $result : ['ok' => true, 'demand_id' => $result, 'demands' => CJS_Inv_Demands::for_order((int) $need['order_id']), 'needs' => CJS_Inv_Needs::for_order((int) $need['order_id'])];
+        });
+        self::route('/needs/(?P<id>\d+)', 'DELETE', function ($r) {
+            $result = CJS_Inv_Needs::remove((int) $r['id']);
+            return is_wp_error($result) ? $result : ['ok' => true];
+        });
+        self::route('/needs/(?P<id>\d+)/restore', 'POST', function ($r) {
+            $result = CJS_Inv_Needs::restore((int) $r['id']);
+            return is_wp_error($result) ? $result : ['ok' => true];
+        });
+        self::route('/demands/(?P<id>\d+)/reopen-need', 'POST', function ($r) {
+            $result = CJS_Inv_Needs::reopen_from_demand((int) $r['id']);
+            return is_wp_error($result) ? $result : ['ok' => true, 'need_id' => $result];
         });
 
         self::route('/demands/(?P<id>\d+)', 'PATCH', function ($r) {
             $p = self::p($r);
             $data = [];
-            foreach (['qty', 'note', 'item_id'] as $k) {
+            foreach (['qty', 'note', 'item_id', 'weight', 'praba'] as $k) {
                 if (array_key_exists($k, $p)) {
                     $data[$k] = $p[$k];
                 }
@@ -341,6 +358,9 @@ class CJS_API {
 
         self::route('/categories/(?P<id>\d+)/number-facets', 'GET', function ($r) {
             return ['facets' => (object) CJS_Inv_Catalog::number_facets((int) $r['id'])];
+        });
+        self::route('/items/index', 'GET', function () {
+            return CJS_Inv_Catalog::suggestion_index();
         });
         self::route('/items/suggestions', 'GET', function ($r) {
             $p = self::p($r);

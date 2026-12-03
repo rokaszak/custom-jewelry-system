@@ -3,7 +3,7 @@
  * Plugin Name: Custom Jewelry System
  * Plugin URI: https://Proven.lt/
  * Description: Order production, inventory and stock management for jewelers
- * Version: 2.0.2
+ * Version: 2.1.1
  * Author: Rokas Zakarauskas
  * Text Domain: custom-jewelry-system
  * Domain Path: /languages
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('CJS_VERSION', '2.0.2');
+define('CJS_VERSION', '2.1.1');
 define('CJS_PLUGIN_FILE', __FILE__);
 define('CJS_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('CJS_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -34,9 +34,11 @@ $cjs_files = [
     'includes/class-cjs-logger.php',
     'includes/inventory/class-cjs-inv-db.php',
     'includes/inventory/class-cjs-inv-catalog.php',
+    'includes/inventory/class-cjs-inv-search.php',
     'includes/inventory/class-cjs-inv-metals.php',
     'includes/inventory/class-cjs-inv-stock.php',
     'includes/inventory/class-cjs-inv-demands.php',
+    'includes/inventory/class-cjs-inv-needs.php',
     'includes/inventory/class-cjs-inv-flow.php',
     'includes/inventory/class-cjs-inv-stock-orders.php',
     'includes/inventory/class-cjs-inv-discrepancies.php',
@@ -88,6 +90,7 @@ add_action('plugins_loaded', function () {
     load_plugin_textdomain('custom-jewelry-system', false, dirname(CJS_PLUGIN_BASENAME) . '/languages');
     CJS_Order_Extension::init();
     CJS_Inv_Demands::init();
+    CJS_Inv_Needs::init();
     CJS_Woo_Sync::init();
     CJS_API::init();
     CJS_Calendar_API::init();
@@ -96,6 +99,7 @@ add_action('plugins_loaded', function () {
     CJS_Size_Kit::init();
     CJS_Checkout_Deadline::init();
     CJS_Order_Type_Assigner::init();
+    add_filter('cjs_kit_available', ['CJS_Admin', 'kit_available']);
     if (is_admin()) {
         CJS_Admin::init();
     }

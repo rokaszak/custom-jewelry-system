@@ -11,7 +11,7 @@ import { CategoryIcon } from '../../components/icons'
 import InventoryBadge from '../../components/InventoryBadge'
 import ItemDialog from '../../components/ItemDialog'
 import ItemPicker from '../../components/ItemPicker'
-import { PRABA_REF, atRefOf, ceil3, grams3, neededOf, qty } from '../../lib/format'
+import { PRABA_REF, atRefOf, ceil3, metalName, neededOf, qty } from '../../lib/format'
 
 export function DraftNote({ show }) {
   if (!show) return null
@@ -113,11 +113,11 @@ function plan(rows, needOf) {
     let help = ''
     let s = null
     if (r.demandId) {
-      s = state.get(r.demandId) || { need: needOf(r), covered: 0, number: r.orderNumber, unit: r.unit, metal, name: r.name }
+      s = state.get(r.demandId) || { need: needOf(r), covered: 0, number: r.orderNumber, unit: r.unit, metal, metalName: r.metal, name: r.name }
       const left = Math.max(0, ceil3(Math.round((s.need - s.covered) * 1e4) / 1e4))
       if (left > 0 && !noItem) {
         suggestion = metal ? neededOf(left, p) : left
-        if (metal && typed === null) help = p === PRABA_REF ? `Order #${s.number} needs ${grams3(left, r.unit)} at ${PRABA_REF}` : `Order #${s.number} needs ${grams3(left, r.unit)} at ${PRABA_REF}, which is ${grams3(suggestion, r.unit)} of ${item.name}`
+        if (metal && typed === null) help = p === PRABA_REF ? `Order #${s.number} needs ${qty(left, r.unit)} of ${metalName(r.metal, PRABA_REF)}` : `Order #${s.number} needs ${qty(left, r.unit)} of ${metalName(r.metal, PRABA_REF)}, which is ${qty(suggestion, r.unit)} of ${item.name}`
       }
     }
     const amount = typed === null ? suggestion : numOf(typed)
@@ -143,7 +143,7 @@ function plan(rows, needOf) {
   for (const [id, s] of state.entries()) {
     const left = Math.max(0, ceil3(Math.round((s.need - s.covered) * 1e4) / 1e4))
     if (left <= 0) covered.add(id)
-    if (left > 0 && left < s.need) still.push(s.metal ? `Order #${s.number} still needs ${grams3(left, s.unit)} of ${s.name} at ${PRABA_REF}` : `Order #${s.number} still needs ${qty(left, s.unit)} of ${s.name}`)
+    if (left > 0 && left < s.need) still.push(s.metal ? `Order #${s.number} still needs ${qty(left, s.unit)} of ${metalName(s.metalName, PRABA_REF)}` : `Order #${s.number} still needs ${qty(left, s.unit)} of ${s.name}`)
   }
   return { views, still, covered }
 }

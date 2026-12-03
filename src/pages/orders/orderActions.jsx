@@ -186,7 +186,7 @@ export function OrderActionsProvider({ children, onCompleted }) {
     try {
       await post(`orders/${order.id}/complete`)
       toast.success('Užsakymas užbaigtas.')
-      qc.invalidateQueries({ queryKey: ['orders'] })
+      qc.invalidateQueries({ queryKey: ['orders'], refetchType: 'active' })
       qc.invalidateQueries({ queryKey: ['bootstrap'] })
       if (onCompleted) onCompleted(order)
       return true

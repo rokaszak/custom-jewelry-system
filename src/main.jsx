@@ -25,10 +25,17 @@ const WooListGuard = lazy(() => import('./pages/orders/WooGuards').then((m) => (
 
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { staleTime: 20_000, retry: 1, refetchOnWindowFocus: true },
+    queries: { staleTime: 20_000, retry: 1, refetchOnWindowFocus: false, refetchOnReconnect: false },
     mutations: { retry: 0 },
   },
 })
+
+const LIST_KEYS = new Set(['orders', 'required', 'items', 'stock-orders', 'discrepancies', 'documents', 'movements', 'log', 'timeline'])
+const invalidate = queryClient.invalidateQueries.bind(queryClient)
+queryClient.invalidateQueries = (filters, options) => {
+  const key = filters && Array.isArray(filters.queryKey) ? filters.queryKey[0] : null
+  return invalidate(LIST_KEYS.has(key) && !filters.refetchType ? { ...filters, refetchType: 'none' } : filters, options)
+}
 
 let portal = null
 function portalContainer() {

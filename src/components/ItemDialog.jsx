@@ -37,6 +37,55 @@ function words(s) {
   return ` ${norm(s).replace(/[^a-z0-9.,]+/g, ' ').replace(/\s+/g, ' ').trim()} `
 }
 
+function matchFields(cat, text, unitById) {
+  let rest = text
+  const values = {}
+  let score = 0
+  const choices = (f) => f.choices.filter((c) => !c.archived && words(c.label).trim())
+  for (const f of cat.fields || []) {
+    if (f.type !== 'select') continue
+    const hit = choices(f)
+      .sort((a, b) => b.label.length - a.label.length)
+      .find((c) => rest.includes(words(c.label)))
+    if (hit) {
+      values[f.id] = { choice_id: hit.id }
+      rest = rest.replace(words(hit.label), ' ')
+      score++
+    }
+  }
+  for (const f of cat.fields || []) {
+    if (f.type !== 'select' || values[f.id]) continue
+    for (const token of rest.trim().split(' ')) {
+      if (token.length < 3 || !/[a-z]/.test(token)) continue
+      const hits = choices(f).filter((c) => norm(c.label).split(/[^a-z0-9.,]+/).some((w) => w.startsWith(token)))
+      if (hits.length === 1) {
+        values[f.id] = { choice_id: hits[0].id }
+        rest = rest.replace(` ${token} `, ' ')
+        score++
+        break
+      }
+    }
+  }
+  for (const f of cat.fields || []) {
+    if (f.type !== 'number' || !f.unit_ids.length) continue
+    const re = /(\d+(?:[.,]\d+)?)\s*([a-z]+)?/g
+    let m
+    while ((m = re.exec(rest))) {
+      let unitId = f.unit_ids[0]
+      if (m[2]) {
+        const u = f.unit_ids.find((id) => norm(unitById[id]?.label) === m[2])
+        if (!u) continue
+        unitId = u
+      }
+      values[f.id] = { value_number: m[1].replace(',', '.'), unit_id: unitId }
+      rest = rest.replace(m[0], ' ')
+      score++
+      break
+    }
+  }
+  return { values, rest, score }
+}
+
 function guessFromText(text, categories, unitById, fixedId, preferredId) {
   if (!text || !categories.length) return null
   let rest = words(text)
@@ -45,35 +94,24 @@ function guessFromText(text, categories, unitById, fixedId, preferredId) {
     cat = [...categories].sort((a, b) => b.name.length - a.name.length).find((c) => words(c.name).trim() && rest.includes(words(c.name)))
     if (cat) rest = rest.replace(words(cat.name), ' ')
   }
-  if (!cat) cat = categories.find((c) => c.id === Number(preferredId)) || categories[0]
-  const values = {}
-  for (const f of cat.fields || []) {
-    if (f.type !== 'select') continue
-    const hit = f.choices
-      .filter((c) => !c.archived && words(c.label).trim())
-      .sort((a, b) => b.label.length - a.label.length)
-      .find((c) => rest.includes(words(c.label)))
-    if (hit) {
-      values[f.id] = { choice_id: hit.id }
-      rest = rest.replace(words(hit.label), ' ')
+  let found
+  if (cat) {
+    found = matchFields(cat, rest, unitById)
+  } else {
+    const preferred = categories.find((c) => c.id === Number(preferredId)) || categories[0]
+    let best = { cat: preferred, found: matchFields(preferred, rest, unitById) }
+    for (const c of categories) {
+      const f = matchFields(c, rest, unitById)
+      if (f.score > best.found.score) best = { cat: c, found: f }
     }
+    cat = best.cat
+    found = best.found
   }
-  for (const f of cat.fields || []) {
-    if (f.type !== 'number' || !f.unit_ids.length) continue
-    const m = rest.match(/(\d+(?:[.,]\d+)?)\s*([a-z]+)?/)
-    if (!m) continue
-    let unitId = f.unit_ids[0]
-    if (m[2]) {
-      const u = f.unit_ids.find((id) => norm(unitById[id]?.label) === m[2])
-      if (u) unitId = u
-    }
-    values[f.id] = { value_number: m[1].replace(',', '.'), unit_id: unitId }
-    rest = rest.replace(m[0], ' ')
-  }
-  return { category_id: cat.id, values }
+  const leftover = /[a-z]/.test(found.rest)
+  return { category_id: cat.id, values: found.values, leftover }
 }
 
-function freshForm({ item, categoryId, defaultCategoryId, initialName, catalog, categoryById, unitById }) {
+function freshForm({ item, categoryId, defaultCategoryId, initialName, initialValues, catalog, categoryById, unitById }) {
   if (item?.id) {
     return {
       category_id: item.category_id,
@@ -94,13 +132,18 @@ function freshForm({ item, categoryId, defaultCategoryId, initialName, catalog, 
   const guess = text ? guessFromText(text, catalog.categories, unitById, categoryId, defaultCategoryId) : null
   const catId = Number(categoryId || guess?.category_id || defaultCategoryId || catalog.categories[0]?.id || 0) || ''
   const cat = categoryById[catId]
-  const values = guess && guess.category_id === catId ? guess.values : {}
+  const values = { ...(guess && guess.category_id === catId ? guess.values : {}) }
   const matched = Object.keys(values).length > 0
+  for (const f of cat?.fields || []) {
+    const given = initialValues ? initialValues[f.id] : null
+    if (given && typeof given === 'object') values[f.id] = { ...given }
+  }
+  const keepName = !!text && (!matched || (guess && guess.category_id === catId && guess.leftover))
   return {
     category_id: catId,
     values,
-    name: text && !matched ? text : '',
-    name_edited: !!(text && !matched),
+    name: keepName ? text : '',
+    name_edited: keepName,
     praba: '',
     code: '',
     unit_id: cat?.unit_id || '',
@@ -260,11 +303,11 @@ export function ContextNote({ context }) {
   )
 }
 
-export default function ItemDialog({ isOpen, onClose, item, categoryId, defaultCategoryId, initialName = '', context, onSaved }) {
+export default function ItemDialog({ isOpen, onClose, item, categoryId, defaultCategoryId, initialName = '', initialValues, draftKey, context, onSaved }) {
   const qc = useQueryClient()
   const { catalog, unitById, categoryById } = useCatalog()
   const editing = !!item?.id
-  const draft = useDraft(editing ? `item:${item.id}` : categoryId ? `item:new:${categoryId}` : 'item:new')
+  const draft = useDraft(editing ? `item:${item.id}` : draftKey ? draftKey : categoryId ? `item:new:${categoryId}` : 'item:new')
   const [form, setForm] = useState(null)
   const [dirty, setDirty] = useState(false)
   const [restored, setRestored] = useState(false)
@@ -289,7 +332,7 @@ export default function ItemDialog({ isOpen, onClose, item, categoryId, defaultC
       return
     }
     setRestored(false)
-    setForm(freshForm({ item, categoryId, defaultCategoryId, initialName, catalog, categoryById, unitById }))
+    setForm(freshForm({ item, categoryId, defaultCategoryId, initialName, initialValues, catalog, categoryById, unitById }))
   }, [isOpen, item?.id, ready])
 
   useEffect(() => {

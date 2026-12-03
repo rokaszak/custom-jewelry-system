@@ -310,6 +310,34 @@ class CJS_Inv_Flow {
         return (bool) apply_filters('cjs_inv_may_auto_assign', true, $demand, $rules);
     }
 
+    public static function order_frozen($order_id) {
+        static $cache = [];
+        $order_id = (int) $order_id;
+        if ($order_id <= 0) {
+            return false;
+        }
+        if (!array_key_exists($order_id, $cache)) {
+            $cache[$order_id] = !self::order_closed($order_id) && !apply_filters('cjs_inv_may_auto_assign', true, ['order_id' => $order_id, 'item_id' => 0], ['exists' => true, 'auto_assign' => true]);
+        }
+        return $cache[$order_id];
+    }
+
+    public static function order_status_label($order_id) {
+        static $cache = [];
+        $order_id = (int) $order_id;
+        if (!array_key_exists($order_id, $cache)) {
+            $status = (string) CJS_Inv_Demands::order_status_fast($order_id);
+            $labels = function_exists('wc_get_order_statuses') ? wc_get_order_statuses() : [];
+            $key = strpos($status, 'wc-') === 0 ? $status : 'wc-' . $status;
+            $cache[$order_id] = isset($labels[$key]) ? (string) $labels[$key] : $status;
+        }
+        return $cache[$order_id];
+    }
+
+    public static function line_frozen(array $demand) {
+        return ($demand['state'] ?? '') === 'open' && (float) $demand['qty_allocated'] < (float) $demand['qty'] && self::order_frozen((int) $demand['order_id']);
+    }
+
     public static function order_closed($order_id, $status = null) {
         $status = $status ?? CJS_Inv_Demands::order_status_fast((int) $order_id);
         return $status === '' || in_array($status, CJS_Inv_Demands::CLOSED_STATUSES, true);
@@ -495,6 +523,7 @@ class CJS_Inv_Flow {
             'item_id' => (int) $d['item_id'],
             'item_name' => self::line_name($d),
             'metal' => ($m = CJS_Inv_Metals::of_line($d)) ? $m['metal'] : null,
+            'entered' => CJS_Inv_Demands::entered($d),
             'category_id' => $rules['category_id'],
             'category' => $rules['category'],
             'unit' => CJS_Inv_Catalog::unit_label($d['unit_id']),
@@ -993,7 +1022,7 @@ class CJS_Inv_Flow {
             'item_id' => $item_id,
             'qty' => $qty,
             'source_type' => 'count',
-            'note' => sprintf(__('+%1$s found for order #%2$s at status %3$s', 'custom-jewelry-system'), CJS_Inv_DB::fmt($qty), $number, $label),
+            'note' => sprintf(__('+%1$s %2$s found for order #%3$s at status %4$s', 'custom-jewelry-system'), CJS_Inv_DB::fmt($qty), CJS_Inv_Catalog::unit_label((int) $d['unit_id']), $number, $label),
         ], $doc);
         if (is_wp_error($batch_id)) {
             throw new CJS_Inv_Exception($batch_id);

@@ -34,6 +34,7 @@ class CJS_Admin {
         add_action('add_meta_boxes', [__CLASS__, 'meta_boxes'], 10, 2);
         add_filter('admin_body_class', [__CLASS__, 'body_class']);
         add_filter('script_loader_tag', [__CLASS__, 'module_tag'], 10, 3);
+        add_action('cjs_enqueue_kit', [__CLASS__, 'enqueue_kit']);
         add_action('admin_notices', [__CLASS__, 'notices']);
     }
 
@@ -244,8 +245,49 @@ class CJS_Admin {
         return file_exists(CJS_PLUGIN_DIR . 'build/app.js') ? 'app.js' : '';
     }
 
+    public static function kit_file() {
+        $manifest = CJS_PLUGIN_DIR . 'build/manifest.json';
+        if (!is_readable($manifest)) {
+            return '';
+        }
+        $data = json_decode((string) file_get_contents($manifest), true);
+        $file = is_array($data) ? (string) ($data['src/kit.jsx']['file'] ?? '') : '';
+        return $file !== '' && strpos($file, '..') === false && file_exists(CJS_PLUGIN_DIR . 'build/' . $file) ? $file : '';
+    }
+
+    public static function kit_available($available = false) {
+        return current_user_can(self::CAP) && self::kit_file() !== '';
+    }
+
+    public static function enqueue_kit() {
+        if (!self::kit_available()) {
+            return;
+        }
+        $css = self::css_file();
+        if ($css !== '' && !wp_style_is('cjs-app', 'enqueued')) {
+            wp_enqueue_style('cjs-app', CJS_PLUGIN_URL . 'build/' . $css, [], null);
+        }
+        if (wp_script_is('cjs-kit', 'enqueued')) {
+            return;
+        }
+        wp_enqueue_script('cjs-kit', CJS_PLUGIN_URL . 'build/' . self::kit_file(), [], null, true);
+        $boot = [
+            'rest' => esc_url_raw(rest_url(CJS_API::NS . '/')),
+            'nonce' => wp_create_nonce('wp_rest'),
+            'ajax' => admin_url('admin-ajax.php'),
+            'admin' => admin_url(),
+            'pluginUrl' => CJS_PLUGIN_URL,
+            'version' => CJS_VERSION,
+            'view' => 'kit',
+            'pages' => array_map(function ($p) { return $p[1]; }, self::PAGES),
+            'locale' => get_user_locale(),
+            'hpos' => CJS_Orders::hpos(),
+        ];
+        wp_add_inline_script('cjs-kit', 'window.CJS_BOOT = window.CJS_BOOT || ' . wp_json_encode($boot) . ';', 'before');
+    }
+
     public static function module_tag($tag, $handle, $src) {
-        if ($handle !== 'cjs-app') {
+        if ($handle !== 'cjs-app' && $handle !== 'cjs-kit') {
             return $tag;
         }
         return preg_replace_callback('/<script\b([^>]*\bsrc=[^>]*)>/i', function ($m) {

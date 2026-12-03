@@ -125,11 +125,21 @@ class CJS_Orders {
         return $keys;
     }
 
-    public static function requested_offers(array $meta) {
+    public static function requested_offers(array $meta, $order_id = 0) {
+        global $wpdb;
         $out = [];
         foreach (CJS_Size_Kit::offers() as $o) {
             if (($meta[CJS_Size_Kit::meta_key($o['category'])] ?? '') === 'yes') {
-                $out[] = ['category_id' => (int) $o['category']['id'], 'name' => (string) $o['category']['name']];
+                $cid = (int) $o['category']['id'];
+                $complete = false;
+                if ((int) $order_id > 0) {
+                    $complete = (bool) $wpdb->get_var($wpdb->prepare(
+                        'SELECT 1 FROM ' . CJS_Inv_DB::t('demands') . ' d LEFT JOIN ' . CJS_Inv_DB::t('items') . " i ON i.id = d.item_id WHERE d.order_id = %d AND d.state = 'done' AND COALESCE(i.category_id, d.category_id) = %d LIMIT 1",
+                        (int) $order_id,
+                        $cid
+                    ));
+                }
+                $out[] = ['category_id' => $cid, 'name' => (string) $o['category']['name'], 'complete' => $complete];
             }
         }
         return $out;
@@ -290,18 +300,19 @@ class CJS_Orders {
         }
         $d = CJS_Inv_DB::t('demands');
         $inv = $args['inventory'] ?? '';
+        $need = CJS_Inv_Needs::ready() ? 'EXISTS (SELECT 1 FROM ' . CJS_Inv_DB::t('needs') . " nn WHERE nn.order_id = {$s['id']} AND nn.state = 'open')" : '0 = 1';
         if ($inv === 'any') {
-            $where[] = "EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled')";
+            $where[] = "(EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled') OR $need)";
         } elseif ($inv === 'none') {
-            $where[] = "NOT EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled')";
+            $where[] = "NOT EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled') AND NOT $need";
         } elseif ($inv === 'missing') {
-            $where[] = "{$s['id']} IN (" . CJS_Inv_DB::ids_in(CJS_Inv_Demands::unordered_order_ids()) . ')';
+            $where[] = "({$s['id']} IN (" . CJS_Inv_DB::ids_in(CJS_Inv_Demands::unordered_order_ids()) . ") OR $need)";
         } elseif ($inv === 'ordered') {
             $where[] = "EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state = 'open' AND dd.qty_allocated < dd.qty AND dd.po_line_id IS NOT NULL)";
         } elseif ($inv === 'waiting') {
-            $where[] = "EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state = 'open' AND dd.qty_allocated < dd.qty)";
+            $where[] = "(EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state = 'open' AND dd.qty_allocated < dd.qty) OR $need)";
         } elseif ($inv === 'covered') {
-            $where[] = "EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled') AND NOT EXISTS (SELECT 1 FROM $d dd2 WHERE dd2.order_id = {$s['id']} AND dd2.state = 'open' AND dd2.qty_allocated < dd2.qty)";
+            $where[] = "EXISTS (SELECT 1 FROM $d dd WHERE dd.order_id = {$s['id']} AND dd.state <> 'cancelled') AND NOT EXISTS (SELECT 1 FROM $d dd2 WHERE dd2.order_id = {$s['id']} AND dd2.state = 'open' AND dd2.qty_allocated < dd2.qty) AND NOT $need";
         }
         if (!empty($args['stock_order_status']) && is_array($args['stock_order_status'])) {
             $vals = array_map(function ($v) use ($wpdb) { return $wpdb->prepare('%s', (string) $v); }, $args['stock_order_status']);
@@ -468,7 +479,7 @@ class CJS_Orders {
             'order_type' => (string) (($ext['order_type'] ?? '') !== '' ? $ext['order_type'] : 'Įprastas'),
             'assigned_hours' => $assigned,
             'completed_hours' => (float) ($ext['completed_hours'] ?? 0),
-            'checkout_offers' => self::requested_offers($meta),
+            'checkout_offers' => self::requested_offers($meta, $oid),
             'custom_deadline' => isset($meta['cjs_custom_deadline']) && CJS_Deadlines::is_valid_ymd($meta['cjs_custom_deadline']) ? $meta['cjs_custom_deadline'] : null,
             'inventory' => $summary,
             'inv_lines' => $lines,
@@ -561,14 +572,15 @@ class CJS_Orders {
             return [];
         }
         $rows = $wpdb->get_results(
-            'SELECT d.id, d.order_id, d.item_id, d.metal, d.qty, d.qty_allocated, d.state, d.unit_id, d.po_line_id, d.created_at, i.name, COALESCE(i.returnable, 0) AS returnable, COALESCE(i.category_id, d.category_id) AS category_id
+            'SELECT d.id, d.order_id, d.item_id, d.metal, d.qty, d.qty_allocated, d.state, d.unit_id, d.po_line_id, d.created_at, d.source, d.source_ref' . (CJS_Inv_DB::has_column('demands', 'entered_qty') && CJS_Inv_DB::has_column('demands', 'entered_praba') ? ', d.entered_qty, d.entered_praba' : '') . ', i.name, COALESCE(i.returnable, 0) AS returnable, COALESCE(i.category_id, d.category_id) AS category_id
              FROM ' . CJS_Inv_DB::t('demands') . ' d LEFT JOIN ' . CJS_Inv_DB::t('items') . ' i ON i.id = d.item_id
              WHERE d.order_id IN (' . CJS_Inv_DB::ids_in($ids) . ") AND d.state <> 'cancelled' AND (i.id IS NOT NULL OR d.metal IS NOT NULL)
              ORDER BY d.order_id, d.order_item_id IS NULL, d.order_item_id, d.id",
             ARRAY_A
         ) ?: [];
+        $need_lines = self::need_lines_for($ids);
         if (!$rows) {
-            return [];
+            return $need_lines;
         }
         $demand_ids = array_map(function ($r) { return (int) $r['id']; }, $rows);
         $alloc_rows = $wpdb->get_results(
@@ -603,6 +615,7 @@ class CJS_Orders {
                 'qty' => (float) $r['qty'],
                 'allocated' => (float) $r['qty_allocated'],
                 'missing' => (float) $missing,
+                'frozen' => CJS_Inv_Flow::line_frozen($r),
                 'missing_at_default' => CJS_Inv_Flow::missing_at_default((float) $missing, $rules),
                 'fineness' => $rules['has_fineness'],
                 'unit' => CJS_Inv_Catalog::unit_label($r['unit_id']),
@@ -620,7 +633,55 @@ class CJS_Orders {
                 ] : null,
                 'source_stock_order' => $sources[$did] ?? null,
                 'removed' => (int) $r['returnable'] === 1 && $r['state'] === 'done',
+                'entered' => method_exists('CJS_Inv_Demands', 'entered') ? CJS_Inv_Demands::entered($r) : null,
             ] + CJS_Inv_Stock_Orders::parts_fields($r, $parts);
+        }
+        foreach ($need_lines as $oid => $list) {
+            $out[$oid] = array_merge($out[$oid] ?? [], $list);
+        }
+        return $out;
+    }
+
+    private static function need_lines_for(array $ids) {
+        $out = [];
+        try {
+            $open = [];
+            foreach (CJS_Inv_Needs::open_for_orders($ids) as $n) {
+                $oid = (int) $n['order_id'];
+                if (!isset($open[$oid])) {
+                    $open[$oid] = CJS_Inv_Needs::order_open($oid);
+                }
+                if (!$open[$oid]) {
+                    continue;
+                }
+                $out[$oid][] = [
+                    'id' => 'n' . (int) $n['id'],
+                    'need_id' => (int) $n['id'],
+                    'item_id' => 0,
+                    'category_id' => (int) $n['category_id'],
+                    'name' => (string) $n['label'],
+                    'metal' => null,
+                    'metal_items' => null,
+                    'metal_unit_note' => null,
+                    'qty' => (float) $n['qty'],
+                    'allocated' => 0.0,
+                    'missing' => (float) $n['qty'],
+                    'missing_at_default' => (float) $n['qty'],
+                    'fineness' => false,
+                    'unit' => CJS_Inv_Catalog::unit_label((int) $n['unit_id']),
+                    'state' => 'waiting',
+                    'markers' => CJS_Inv_Flow::markers([]),
+                    'ordered' => null,
+                    'returnable' => false,
+                    'pieces' => [],
+                    'stock_order' => null,
+                    'source_stock_order' => null,
+                    'removed' => false,
+                    'entered' => null,
+                ];
+            }
+        } catch (Throwable $e) {
+            error_log('CJS open needs for the orders list failed: ' . $e->getMessage());
         }
         return $out;
     }
@@ -787,6 +848,7 @@ class CJS_Orders {
         }
         $row['line_items'] = $items;
         $row['demands'] = CJS_Inv_Demands::for_order($order_id);
+        $row['needs'] = CJS_Inv_Needs::for_order($order_id);
         $row['returnable_history'] = CJS_Inv_Demands::returnable_history($order_id);
         $row['warnings'] = CJS_Inv_Demands::warnings_for_order($order_id);
         $row['currency'] = $order->get_currency();

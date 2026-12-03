@@ -863,6 +863,9 @@ class CJS_Inv_Catalog {
                 error_log('CJS metal lines update failed for item ' . (int) $saved . ': ' . $e->getMessage());
             }
         }
+        if (!is_wp_error($saved) && class_exists('CJS_Inv_Needs')) {
+            CJS_Inv_Needs::after_item_saved((int) $saved);
+        }
         return $saved;
     }
 
@@ -1049,12 +1052,7 @@ class CJS_Inv_Catalog {
         } elseif ($archived === 'archived') {
             $where[] = 'i.archived = 1';
         }
-        if (!empty($args['search'])) {
-            $like = '%' . $wpdb->esc_like(trim($args['search'])) . '%';
-            $where[] = '(i.name LIKE %s OR i.code LIKE %s)';
-            $params[] = $like;
-            $params[] = $like;
-        }
+        $tokens = CJS_Inv_Search::tokens((string) ($args['search'] ?? ''));
         if (!empty($args['ids']) && is_array($args['ids'])) {
             $where[] = 'i.id IN (' . CJS_Inv_DB::ids_in($args['ids']) . ')';
         }
@@ -1082,6 +1080,15 @@ class CJS_Inv_Catalog {
         if ($piece_states) {
             $where[] = 'EXISTS (SELECT 1 FROM ' . CJS_Inv_DB::t('pieces') . ' ps WHERE ps.item_id = i.id AND ps.status IN (' . implode(',', array_unique($piece_states)) . '))';
         }
+        $ranked_ids = null;
+        if ($tokens) {
+            $c = CJS_Inv_DB::t('categories');
+            $base_sql = implode(' AND ', $where);
+            $candidate_sql = "SELECT i.id, i.name, i.code, i.category_id, c.name AS category_name FROM $i i LEFT JOIN $c c ON c.id = i.category_id WHERE $base_sql";
+            $candidates = $wpdb->get_results($params ? $wpdb->prepare($candidate_sql, $params) : $candidate_sql, ARRAY_A) ?: [];
+            $ranked_ids = array_map(function ($r) { return $r['id']; }, CJS_Inv_Search::rank($candidates, $tokens));
+            $where[] = 'i.id IN (' . CJS_Inv_DB::ids_in($ranked_ids) . ')';
+        }
         $where_sql = implode(' AND ', $where);
         $sort_map = [
             'name' => 'i.name',
@@ -1100,16 +1107,24 @@ class CJS_Inv_Catalog {
         $page = max(1, absint($args['page'] ?? 1));
         $offset = ($page - 1) * $per_page;
 
-        $count_sql = "SELECT COUNT(*) FROM $i i WHERE $where_sql";
-        $total = (int) $wpdb->get_var($params ? $wpdb->prepare($count_sql, $params) : $count_sql);
-
         $d = CJS_Inv_DB::t('demands');
         $b = CJS_Inv_DB::t('batches');
-        $sql = "SELECT i.*,
+        $select = "SELECT i.*,
                 (SELECT COALESCE(SUM(d.qty - d.qty_allocated), 0) FROM $d d WHERE d.item_id = i.id AND d.state = 'open' AND d.qty_allocated < d.qty) AS qty_missing,
                 (SELECT COALESCE(SUM(b.qty_on_hand * b.unit_cost), 0) FROM $b b WHERE b.item_id = i.id AND b.unit_cost IS NOT NULL AND b.qty_on_hand > 0) AS stock_value
-                FROM $i i WHERE $where_sql ORDER BY $sort $dir, i.id ASC LIMIT %d OFFSET %d";
-        $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge($params, [$per_page, $offset])), ARRAY_A) ?: [];
+                FROM $i i";
+        if ($ranked_ids !== null && ($args['sort'] ?? 'name') === 'name') {
+            $total = count($ranked_ids);
+            $page_ids = array_slice($ranked_ids, $offset, $per_page);
+            $in = CJS_Inv_DB::ids_in($page_ids);
+            $sql = "$select WHERE $where_sql AND i.id IN ($in) ORDER BY FIELD(i.id, $in) LIMIT %d";
+            $rows = $page_ids ? ($wpdb->get_results($wpdb->prepare($sql, array_merge($params, [$per_page])), ARRAY_A) ?: []) : [];
+        } else {
+            $count_sql = "SELECT COUNT(*) FROM $i i WHERE $where_sql";
+            $total = (int) $wpdb->get_var($params ? $wpdb->prepare($count_sql, $params) : $count_sql);
+            $sql = "$select WHERE $where_sql ORDER BY $sort $dir, i.id ASC LIMIT %d OFFSET %d";
+            $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge($params, [$per_page, $offset])), ARRAY_A) ?: [];
+        }
         $items = array_map([__CLASS__, 'format_item_row'], $rows);
         $fine_ids = [];
         foreach ($items as $it) {
@@ -1408,8 +1423,6 @@ class CJS_Inv_Catalog {
         global $wpdb;
         $i = CJS_Inv_DB::t('items');
         $c = CJS_Inv_DB::t('categories');
-        $v = CJS_Inv_DB::t('item_values');
-        $ch = CJS_Inv_DB::t('field_choices');
         $d = CJS_Inv_DB::t('demands');
         $l = CJS_Inv_DB::t('stock_order_lines');
         $search = trim((string) ($args['search'] ?? ''));
@@ -1442,12 +1455,37 @@ class CJS_Inv_Catalog {
                 $where[] = $w;
             }
         }
-        $tokens = $search !== '' ? array_slice(array_values(array_filter(preg_split('/\s+/u', $search), 'strlen')), 0, 6) : [];
-        foreach ($tokens as $tok) {
-            $like = '%' . $wpdb->esc_like($tok) . '%';
-            $num_like = '%' . $wpdb->esc_like(str_replace(',', '.', $tok)) . '%';
-            $where[] = "(i.name LIKE %s OR i.code LIKE %s OR c.name LIKE %s OR EXISTS (SELECT 1 FROM $v v LEFT JOIN $ch ch ON ch.id = v.choice_id WHERE v.item_id = i.id AND (ch.label LIKE %s OR v.value_text LIKE %s OR CAST(v.value_number AS CHAR) LIKE %s)))";
-            array_push($params, $like, $like, $like, $like, $like, $num_like);
+        $tokens = CJS_Inv_Search::tokens($search);
+        $score_of = [];
+        $rank_of = [];
+        $count_map = [];
+        $total = 0;
+        if ($tokens) {
+            $base_sql = implode(' AND ', $where);
+            $candidate_sql = "SELECT i.id, i.name, i.code, i.category_id, c.name AS category_name FROM $i i INNER JOIN $c c ON c.id = i.category_id WHERE $base_sql";
+            $candidates = $wpdb->get_results($params ? $wpdb->prepare($candidate_sql, $params) : $candidate_sql, ARRAY_A) ?: [];
+            $ranked = CJS_Inv_Search::rank($candidates, $tokens);
+            foreach ($ranked as $pos => $r) {
+                $count_map[$r['category_id']] = ($count_map[$r['category_id']] ?? 0) + 1;
+                $rank_of[$r['id']] = $pos;
+            }
+            $total = count($ranked);
+            if ($browse) {
+                $pick = array_slice($ranked, $offset, $per_category);
+            } else {
+                $pick = array_slice($ranked, 0, $limit);
+                $floor = $pick ? end($pick)['score'] : 0;
+                foreach (array_slice($ranked, $limit, 500) as $r) {
+                    if ($r['score'] < $floor) {
+                        break;
+                    }
+                    $pick[] = $r;
+                }
+            }
+            foreach ($pick as $r) {
+                $score_of[$r['id']] = $r['score'];
+            }
+            $where[] = 'i.id IN (' . CJS_Inv_DB::ids_in(array_keys($score_of)) . ')';
         }
         $where_sql = implode(' AND ', $where);
         $usage_sql = "SELECT u.item_id, SUM(u.n) AS n FROM (
@@ -1455,7 +1493,7 @@ class CJS_Inv_Catalog {
                 UNION ALL
                 SELECT item_id, COUNT(*) AS n FROM $l WHERE created_at >= %s GROUP BY item_id
             ) u GROUP BY u.item_id";
-        $max_rows = $browse ? $per_category : ($tokens ? $limit : 2000);
+        $max_rows = $browse ? $per_category : ($tokens ? max(1, count($score_of)) : 2000);
         $cap = $browse ? $per_category : ($tokens ? $limit : $per_category);
         $sql = "SELECT i.*, c.name AS category_name, c.sort_order AS category_sort, COALESCE(us.n, 0) AS usage_count
                 FROM $i i
@@ -1464,15 +1502,34 @@ class CJS_Inv_Catalog {
                 WHERE $where_sql
                 ORDER BY usage_count DESC, (i.qty_on_hand - i.qty_reserved) DESC, i.name ASC, i.id ASC
                 LIMIT %d OFFSET %d";
-        $rows = $wpdb->get_results($wpdb->prepare($sql, array_merge([$since, $since], $params, [$max_rows, $offset])), ARRAY_A) ?: [];
+        $rows = ($tokens && !$score_of) ? [] : ($wpdb->get_results($wpdb->prepare($sql, array_merge([$since, $since], $params, [$max_rows, $tokens ? 0 : $offset])), ARRAY_A) ?: []);
 
-        $count_sql = "SELECT i.category_id, COUNT(*) AS n FROM $i i INNER JOIN $c c ON c.id = i.category_id WHERE $where_sql GROUP BY i.category_id";
-        $counts = $wpdb->get_results($params ? $wpdb->prepare($count_sql, $params) : $count_sql, ARRAY_A) ?: [];
-        $count_map = [];
-        $total = 0;
-        foreach ($counts as $row) {
-            $count_map[(int) $row['category_id']] = (int) $row['n'];
-            $total += (int) $row['n'];
+        if ($tokens) {
+            usort($rows, function ($a, $b) use ($score_of, $rank_of, $browse) {
+                $ia = (int) $a['id'];
+                $ib = (int) $b['id'];
+                if (!$browse) {
+                    $sa = $score_of[$ia] ?? 0;
+                    $sb = $score_of[$ib] ?? 0;
+                    if ($sa !== $sb) {
+                        return $sb <=> $sa;
+                    }
+                    if ((int) $a['usage_count'] !== (int) $b['usage_count']) {
+                        return (int) $b['usage_count'] <=> (int) $a['usage_count'];
+                    }
+                }
+                return ($rank_of[$ia] ?? 0) <=> ($rank_of[$ib] ?? 0);
+            });
+            if (!$browse) {
+                $rows = array_slice($rows, 0, $limit);
+            }
+        } else {
+            $count_sql = "SELECT i.category_id, COUNT(*) AS n FROM $i i INNER JOIN $c c ON c.id = i.category_id WHERE $where_sql GROUP BY i.category_id";
+            $counts = $wpdb->get_results($params ? $wpdb->prepare($count_sql, $params) : $count_sql, ARRAY_A) ?: [];
+            foreach ($counts as $row) {
+                $count_map[(int) $row['category_id']] = (int) $row['n'];
+                $total += (int) $row['n'];
+            }
         }
 
         $sections = [];
@@ -1484,12 +1541,14 @@ class CJS_Inv_Catalog {
                     'name' => $row['category_name'],
                     'sort' => (int) $row['category_sort'],
                     'usage' => 0,
+                    'best' => 0,
                     'total' => $count_map[$cid] ?? 0,
                     'items' => [],
                 ];
             }
             $usage = (int) $row['usage_count'];
             $sections[$cid]['usage'] += $usage;
+            $sections[$cid]['best'] = max($sections[$cid]['best'], $score_of[(int) $row['id']] ?? 0);
             if (count($sections[$cid]['items']) < $cap) {
                 $item = self::format_item_row($row);
                 $item['usage'] = $usage;
@@ -1499,6 +1558,9 @@ class CJS_Inv_Catalog {
         }
         $sections = array_values($sections);
         usort($sections, function ($a, $b) {
+            if ($a['best'] !== $b['best']) {
+                return $b['best'] <=> $a['best'];
+            }
             if ($a['usage'] !== $b['usage']) {
                 return $b['usage'] <=> $a['usage'];
             }
@@ -1509,7 +1571,7 @@ class CJS_Inv_Catalog {
         });
         $metal_free = [];
         foreach ($sections as &$section) {
-            unset($section['sort']);
+            unset($section['sort'], $section['best']);
             $section['items'] = self::group_metal_items($section['items']);
             foreach ($section['items'] as &$it) {
                 if ($it['metal'] === null) {
@@ -1531,5 +1593,56 @@ class CJS_Inv_Catalog {
             'has_more' => $browse && ($offset + count($rows)) < $total,
             'sections' => $sections,
         ];
+    }
+
+    public static function suggestion_index($cap = 1500) {
+        global $wpdb;
+        $i = CJS_Inv_DB::t('items');
+        $c = CJS_Inv_DB::t('categories');
+        $d = CJS_Inv_DB::t('demands');
+        $l = CJS_Inv_DB::t('stock_order_lines');
+        $cap = max(1, (int) $cap);
+        $total = (int) $wpdb->get_var("SELECT COUNT(*) FROM $i i INNER JOIN $c c ON c.id = i.category_id WHERE i.archived = 0 AND c.archived = 0");
+        if ($total > $cap) {
+            return ['complete' => false, 'total' => $total, 'categories' => [], 'items' => []];
+        }
+        $since = wp_date('Y-m-d H:i:s', time() - YEAR_IN_SECONDS);
+        $usage_sql = "SELECT u.item_id, SUM(u.n) AS n FROM (
+                SELECT item_id, COUNT(*) AS n FROM $d WHERE state <> 'cancelled' AND created_at >= %s GROUP BY item_id
+                UNION ALL
+                SELECT item_id, COUNT(*) AS n FROM $l WHERE created_at >= %s GROUP BY item_id
+            ) u GROUP BY u.item_id";
+        $sql = "SELECT i.*, c.name AS category_name, c.sort_order AS category_sort, COALESCE(us.n, 0) AS usage_count
+                FROM $i i
+                INNER JOIN $c c ON c.id = i.category_id
+                LEFT JOIN ($usage_sql) us ON us.item_id = i.id
+                WHERE i.archived = 0 AND c.archived = 0
+                ORDER BY usage_count DESC, (i.qty_on_hand - i.qty_reserved) DESC, i.name ASC, i.id ASC
+                LIMIT %d";
+        $rows = $wpdb->get_results($wpdb->prepare($sql, $since, $since, $cap), ARRAY_A) ?: [];
+        $docs = CJS_Inv_Search::docs($rows);
+        $categories = [];
+        $metal_free = [];
+        $items = [];
+        foreach ($rows as $row) {
+            $cid = (int) $row['category_id'];
+            if (!isset($categories[$cid])) {
+                $categories[$cid] = ['id' => $cid, 'name' => $row['category_name'], 'sort' => (int) $row['category_sort'], 'words' => $docs[(int) $row['id']]['category'] ?? []];
+            }
+            $item = self::format_item_row($row);
+            $item['usage'] = (int) $row['usage_count'];
+            $item['category'] = $row['category_name'];
+            if ($item['metal'] !== null) {
+                $mk = $item['category_id'] . '|' . CJS_Inv_Metals::key($item['metal']) . '|' . $item['unit_id'];
+                if (!isset($metal_free[$mk])) {
+                    $metal_free[$mk] = CJS_Inv_Metals::free_at_ref($item['category_id'], $item['metal'], $item['unit_id']);
+                }
+                $item['metal_free'] = $metal_free[$mk];
+            }
+            $doc = $docs[$item['id']] ?? [];
+            $item['index'] = ['name' => $doc['name'] ?? [], 'code' => $doc['code'] ?? [], 'values' => $doc['values'] ?? [], 'metal' => $item['metal'] !== null ? CJS_Inv_Metals::key($item['metal']) : null];
+            $items[] = $item;
+        }
+        return ['complete' => true, 'total' => count($items), 'categories' => array_values($categories), 'items' => $items];
     }
 }

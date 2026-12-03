@@ -1,5 +1,5 @@
 import { Chip } from '@heroui/react'
-import { defaultFineness, fineQty, hasFineness, missingAtDefault, qty } from '../lib/format'
+import { defaultFineness, fineQty, hasFineness, metalView, missingAtDefault, qty } from '../lib/format'
 import { useCatalog } from '../lib/hooks'
 import { cx } from './ui'
 import { CategoryIcon } from './icons'
@@ -29,8 +29,13 @@ function markerText(l) {
   return ''
 }
 
+export function needLine(need) {
+  return { ...need, id: `n${need.id}`, need_id: need.id, item_id: 0, name: need.label, allocated: 0 }
+}
+
 export function inventoryBadge(line, category, brief = false) {
   const l = line || {}
+  if (l.need_id && !(Number(l.item_id) > 0) && !l.metal) return { status: 'Needs an item', tone: 'danger', solid: true, target: null }
   const s = lineState(l)
   const total = Number(l.qty) || 0
   const got = Math.max(0, Number(l.allocated) || 0)
@@ -50,11 +55,13 @@ export function inventoryBadge(line, category, brief = false) {
     const soText = ordered ? `${placed ? 'Ordered' : 'Not ordered'} ${multi ? '(multi-order)' : `#${ordered.number}`}` : ''
     const fine = hasFineness(l, category) ? (unordered > 0 ? unordered : missingAtDefault(l, category)) : null
     const shelf = l.auto_assign === false && l.item_free !== undefined && Number(l.item_free) >= Number(l.missing)
+    const frozen = !!l.frozen
     if (s === 'partially_available') {
       if (brief) return { status: `${fine !== null ? 'Partially available' : `Partially available ${num(got)} of ${num(total)}`}${marker}`, tone: 'warning', target: toItem }
-      return { status: `${fine !== null ? `Partially available · ${fineQty(fine, l.unit, defaultFineness(l, category))} missing` : `Partially available ${num(got)} of ${num(total)}`}${soText ? ` · ${soText}` : ''}${marker}`, tone: 'warning', target: soTarget || toItem, orderable: !ordered && !shelf }
+      return { status: `${fine !== null ? `Partially available · ${fineQty(fine, l.unit, defaultFineness(l, category))} missing` : `Partially available ${num(got)} of ${num(total)}`}${soText ? ` · ${soText}` : ''}${marker}`, tone: 'warning', target: soTarget || toItem, orderable: !ordered && !shelf && !frozen }
     }
     if (ordered) return { status: `${soText}${marker}`, tone: placed ? 'accent' : 'danger', target: soTarget }
+    if (frozen) return { status: `Frozen by order status${marker}`, tone: 'default', solid: true, target: toItem }
     return { status: `Waiting availability${marker}`, tone: 'danger', solid: true, target: toItem, orderable: !shelf }
   }
   if (s === 'done') return { status: marker.replace(/^ · /, ''), tone: 'success', solid: true, target: fulfilled }
@@ -62,10 +69,22 @@ export function inventoryBadge(line, category, brief = false) {
   return { status: `Reserved${marker}`, tone: l.markers?.sent ? 'accent' : 'success', solid: !!l.markers?.sent, target: fulfilled }
 }
 
+export function lineAmount(line, category) {
+  const mv = metalView(line, category)
+  if (mv) return mv
+  return { name: line?.name ?? line?.item_name ?? '', amount: `× ${fineQty(line?.qty, line?.unit, defaultFineness(line, category))}`, badge: null }
+}
+
+export function chipText(status, name, amount, extra = []) {
+  const head = [status, name].filter(Boolean).join(' · ')
+  const body = !amount ? head : String(amount).startsWith('×') ? `${head} ${amount}`.trim() : [head, amount].filter(Boolean).join(' · ')
+  return [body, ...extra].filter(Boolean).join(' · ')
+}
+
 export function inventoryBadgeText(line, category) {
   const b = inventoryBadge(line, category)
-  const name = line?.name ?? line?.item_name ?? ''
-  return `${[b.status, name].filter(Boolean).join(' · ')} × ${fineQty(b.amountQty ?? line?.qty, line?.unit, defaultFineness(line, category))}`
+  const a = lineAmount(line, category)
+  return chipText(b.status, a.name, a.amount, a.badge ? [a.badge] : [])
 }
 
 export function stockLineBadge(line) {
@@ -140,10 +159,9 @@ export default function InventoryBadge({ line, pieces, onOpenItem, onOpenStockOr
   if (!line) return null
   const category = categoryById[line.category_id]
   const b = inventoryBadge(line, category, !!brief)
-  const name = line.name ?? line.item_name ?? ''
-  const amount = `× ${fineQty(b.amountQty ?? line.qty, line.unit, defaultFineness(line, category))}`
-  const extra = piecesText(pieces)
-  const text = [b.status, name, amount, ...extra].filter(Boolean).join(' · ')
+  const { name, amount, badge } = lineAmount(line, category)
+  const extra = [...(badge ? [badge] : []), ...piecesText(pieces)]
+  const text = chipText(b.status, name, amount, extra)
   if (onOpenDetails) {
     return <ClickChip onClick={onOpenDetails} title={`${text}. Open item`}><ItemChip tone={b.tone} solid={b.solid} status={b.status} name={name} amount={amount} extra={extra} categoryId={line.category_id} className={className} /></ClickChip>
   }

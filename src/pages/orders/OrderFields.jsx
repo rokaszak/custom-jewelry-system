@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Button, ProgressBar } from '@heroui/react'
 import { daysLabel, daysTone, hours } from '../../lib/format'
+import { requestAdd } from '../../lib/invAdd'
+import { useCategorySort } from '../../lib/hooks'
 import { Check, DateInput, NumberInput, SelectField, Tone, cx } from '../../components/ui'
 import InventoryBadge from '../../components/InventoryBadge'
 import { Plus } from '@gravity-ui/icons'
@@ -297,12 +299,13 @@ export function CustomerNote({ order, rows = 2, fill = false }) {
 }
 
 export function InventoryList({ order, onOpen, onOpenStockOrder, onOpenItem, onOrderMissing }) {
-  const lines = Array.isArray(order.inv_lines) ? order.inv_lines : []
+  const byCategory = useCategorySort()
+  const lines = byCategory(Array.isArray(order.inv_lines) ? order.inv_lines : [])
   if (!lines.length) {
     if (!onOpen) return <span className="text-[12px] text-muted">-</span>
     return (
       <span className="inline-flex" onClick={(e) => e.stopPropagation()}>
-        <Button size="sm" variant="tertiary" onPress={onOpen}>
+        <Button size="sm" variant="tertiary" onPress={() => { requestAdd(order.id); onOpen() }}>
           <Plus className="size-4" />
           Add
         </Button>
